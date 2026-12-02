@@ -14,6 +14,7 @@ Design principles:
 from __future__ import annotations
 
 import argparse
+import copy
 import http.server
 import json
 import mimetypes
@@ -21,6 +22,7 @@ import os
 import posixpath
 import signal
 import socketserver
+import sys
 import threading
 import time
 import urllib.error
@@ -44,7 +46,7 @@ else:
     raise RuntimeError("WebKit2 (4.1 or 4.0) GI typelib is required")
 
 from gi.repository import Gdk, GdkX11, GLib, Gtk, WebKit2  # noqa: E402
-from Xlib import X, display as xdisplay  # noqa: E402
+from Xlib import X, display as xdisplay, error as xerror  # noqa: E402
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -209,13 +211,34 @@ def _safe_widget_id(wid: str) -> str | None:
     return wid
 
 
+def _safe_entry_path(wdir: Path, raw_entry: Any) -> tuple[str, Path] | None:
+    if not isinstance(raw_entry, str):
+        return None
+    normalized = raw_entry.replace("\\", "/").lstrip("/")
+    if not normalized:
+        return None
+    parts = [p for p in normalized.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    rel = "/".join(parts)
+    base = wdir.resolve()
+    target = (base / rel).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return None
+    if target == base:
+        return None
+    return rel, target
+
+
 def _dir_signature(path: Path) -> tuple[tuple[str, int, int], ...]:
     """Compute a lightweight mtime+size signature for hot-reload detection."""
     entries: list[tuple[str, int, int]] = []
     if not path.is_dir():
         return ()
     for root, dirs, files in os.walk(path):
-        dirs.sort()
+        dirs[:] = sorted(name for name in dirs if name not in (".git", "node_modules"))
         for fname in sorted(files):
             fp = Path(root) / fname
             try:
@@ -288,8 +311,6 @@ class WidgetInstance:
         if gdk_win is not None:
             self.xid = int(gdk_win.get_xid())
 
-        self.reload_content()
-
     def _eval_js(self, js: str) -> None:
         if hasattr(self.webview, "evaluate_javascript"):
             self.webview.evaluate_javascript(js, -1, None, None, None, None)
@@ -305,7 +326,8 @@ class WidgetInstance:
         return f"<script>{js}</script>"
 
     def apply_geometry(self, meta: dict[str, Any]) -> None:
-        self.meta = meta
+        with self.shell._lock:
+            self.meta = meta
         mx, my, sw, sh = self.shell.monitor_geometry()
         w = max(int(meta.get("width", 280)), 40)
         h = max(int(meta.get("height", 140)), 40)
@@ -328,7 +350,8 @@ class WidgetInstance:
         self.webview.load_uri(url)
 
     def push_data(self, data: Any) -> None:
-        self.data = data
+        with self.shell._lock:
+            self.data = data
         js = f"window.__dwmshellEmitData && window.__dwmshellEmitData({json.dumps(data)});"
         self._eval_js(js)
 
@@ -369,6 +392,8 @@ class DwmShell:
         self._prev_cpu: tuple[int, int] | None = None
         self._aqi_cache: tuple[float, dict[str, Any]] | None = None
         self._lock = threading.RLock()
+        self._sync_scheduled = False
+        self._stopping = False
 
         # Align GTK/WebKit Xft DPI with GDK logical resolution to avoid double-scaling
         # fonts when GDK_SCALE>1 is combined with high Xft.dpi (e.g. GDK_SCALE=2 + Xft.dpi=196).
@@ -415,27 +440,37 @@ class DwmShell:
             prop = self.xroot.get_full_property(self.atom_active, X.AnyPropertyType)
             if prop and len(prop.value) > 0 and int(prop.value[0]) != 0:
                 return True
+        except (xerror.ConnectionClosedError, OSError, EOFError):
+            raise
         except Exception:
             pass
         return False
 
-    def _on_x_event(self, _source: int, _cond: GLib.IOCondition) -> bool:
+    def _on_x_event(self, _source: int, cond: GLib.IOCondition) -> bool:
+        if cond & (GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL):
+            print("dwmshell: X11 event connection closed; removing watch", file=sys.stderr)
+            return GLib.SOURCE_REMOVE
+
         active_changed = False
+        try:
+            while self.xdisp.pending_events():
+                ev = self.xdisp.next_event()
+                if ev.type == X.PropertyNotify and ev.atom == self.atom_active:
+                    active_changed = True
+            new_occ = self._query_occupied() if active_changed else self.occupied
+        except (xerror.ConnectionClosedError, OSError, EOFError) as exc:
+            print(f"dwmshell: X11 event connection failed; removing watch: {exc}", file=sys.stderr)
+            return GLib.SOURCE_REMOVE
 
-        while self.xdisp.pending_events():
-            ev = self.xdisp.next_event()
-            if ev.type == X.PropertyNotify and ev.atom == self.atom_active:
-                active_changed = True
-
-        if active_changed:
-            new_occ = self._query_occupied()
-            if new_occ != self.occupied:
+        if active_changed and new_occ != self.occupied:
+            with self._lock:
                 self.occupied = new_occ
-                self.log(f"occupied={self.occupied}")
-                for inst in self.widgets.values():
-                    inst.set_occupied(self.occupied)
+                instances = tuple(self.widgets.values())
+            self.log(f"occupied={self.occupied}")
+            for inst in instances:
+                inst.set_occupied(self.occupied)
 
-        return True
+        return GLib.SOURCE_CONTINUE
 
     def discover_widget_sources(self) -> dict[str, tuple[Path, dict[str, Any], tuple[tuple[str, int, int], ...]]]:
         """Discover widgets from built-in and user directories (user overrides built-in)."""
@@ -466,41 +501,85 @@ class DwmShell:
                 if not meta.get("enabled", True):
                     found.pop(wid, None)
                     continue
-                entry = str(meta.get("entry", "index.html")).lstrip("/")
-                if not (child / entry).is_file():
+                entry_info = _safe_entry_path(child, meta.get("entry", "index.html"))
+                if entry_info is None or not entry_info[1].is_file():
                     continue
                 found[wid] = (child, meta, _dir_signature(child))
         return found
 
-    def sync_widgets(self) -> bool:
+    def schedule_sync(self) -> None:
+        with self._lock:
+            if self._stopping or self._sync_scheduled:
+                return
+            self._sync_scheduled = True
+        GLib.idle_add(self._on_scheduled_sync)
+
+    def _on_scheduled_sync(self) -> bool:
+        with self._lock:
+            # Clear before scanning so writes arriving during this pass enqueue
+            # another pass, while requests before dispatch share this one.
+            self._sync_scheduled = False
+            if self._stopping:
+                return GLib.SOURCE_REMOVE
+        self.sync_widgets()
+        return GLib.SOURCE_REMOVE
+
+    def _on_periodic_sync(self) -> bool:
+        with self._lock:
+            if self._stopping:
+                return GLib.SOURCE_REMOVE
+        self.sync_widgets()
+        return GLib.SOURCE_CONTINUE
+
+    def sync_widgets(self) -> None:
         discovered = self.discover_widget_sources()
 
         with self._lock:
             self.widget_dirs = {wid: item[0] for wid, item in discovered.items()}
+            removed = [
+                (wid, self.widgets.pop(wid))
+                for wid in list(self.widgets) if wid not in discovered
+            ]
 
-        # Remove deleted or disabled widgets
-        for wid in list(self.widgets.keys()):
-            if wid not in discovered:
-                self.log(f"remove widget {wid}")
-                self.widgets.pop(wid).destroy()
+        # Registry changes are locked; GTK/WebKit calls must stay outside the
+        # lock because their resource requests are served by HTTP threads.
+        for wid, inst in removed:
+            self.log(f"remove widget {wid}")
+            inst.destroy()
 
         # Add new widgets or hot-reload changed widgets
         for wid, (wdir, meta, sig) in discovered.items():
-            existing = self.widgets.get(wid)
+            with self._lock:
+                existing = self.widgets.get(wid)
             if existing is None:
                 self.log(f"load widget {wid} from {wdir}")
                 inst = WidgetInstance(self, wid, wdir, meta, sig)
-                self.widgets[wid] = inst
+                with self._lock:
+                    self.widgets[wid] = inst
+                # Publish before loading: HTML requests need the bridge state.
+                inst.reload_content()
             elif existing.widget_dir != wdir or existing.signature != sig:
                 self.log(f"reload widget {wid}")
-                existing.widget_dir = wdir
-                existing.signature = sig
-                if "data" in meta:
-                    existing.data = meta["data"]
+                with self._lock:
+                    existing.widget_dir = wdir
+                    existing.signature = sig
+                    existing.meta = meta
+                    if "data" in meta:
+                        existing.data = meta["data"]
                 existing.apply_geometry(meta)
                 existing.reload_content()
 
-        return True
+    def snapshot_widgets(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy({
+                wid: {
+                    "xid": hex(inst.xid) if inst.xid else None,
+                    "dir": str(inst.widget_dir),
+                    "meta": inst.meta,
+                    "data": inst.data,
+                }
+                for wid, inst in self.widgets.items()
+            })
 
     def get_system_snapshot(self) -> dict[str, Any]:
         stats = read_system_stats()
@@ -570,7 +649,6 @@ class DwmShell:
             return 400, {"error": "invalid widget id"}
 
         wdir = self.user_widgets_dir / safe_id
-        wdir.mkdir(parents=True, exist_ok=True)
         meta_path = wdir / "widget.json"
         meta: dict[str, Any] = {}
         if meta_path.is_file():
@@ -590,12 +668,20 @@ class DwmShell:
         meta.setdefault("enabled", True)
         meta.setdefault("entry", "index.html")
 
+        entry_info = _safe_entry_path(wdir, meta["entry"])
+        if entry_info is None:
+            return 400, {"error": "invalid entry path"}
+        rel_entry, entry_path = entry_info
+        meta["entry"] = rel_entry
+
+        wdir.mkdir(parents=True, exist_ok=True)
         html = payload.get("html")
         if isinstance(html, str):
-            (wdir / str(meta["entry"]).lstrip("/")).write_text(html, encoding="utf-8")
+            entry_path.parent.mkdir(parents=True, exist_ok=True)
+            entry_path.write_text(html, encoding="utf-8")
 
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        GLib.idle_add(self.sync_widgets)
+        self.schedule_sync()
         return 200, {"ok": True, "id": safe_id, "meta": meta}
 
     def api_push_data(self, wid: str, data: Any) -> tuple[int, dict[str, Any]]:
@@ -604,10 +690,11 @@ class DwmShell:
             return 400, {"error": "invalid widget id"}
 
         def _apply() -> bool:
-            inst = self.widgets.get(safe_id)
+            with self._lock:
+                inst = self.widgets.get(safe_id)
             if inst is not None:
                 inst.push_data(data)
-            return False
+            return GLib.SOURCE_REMOVE
 
         GLib.idle_add(_apply)
         return 200, {"ok": True, "id": safe_id}
@@ -634,7 +721,7 @@ class DwmShell:
                     (Path(root) / dname).rmdir()
             user_dir.rmdir()
 
-        GLib.idle_add(self.sync_widgets)
+        self.schedule_sync()
         return 200, {"ok": True, "id": safe_id}
 
     def _start_http_server(self) -> ShellHTTPServer:
@@ -666,7 +753,9 @@ class DwmShell:
                 path = parsed.path
 
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "widgets": list(shell.widgets.keys())})
+                    with shell._lock:
+                        ids = list(shell.widgets)
+                    self._send_json(200, {"ok": True, "widgets": ids})
                     return
 
                 if path == "/api/system":
@@ -681,15 +770,7 @@ class DwmShell:
                     return
 
                 if path == "/api/widgets":
-                    out = {}
-                    for wid, inst in list(shell.widgets.items()):
-                        out[wid] = {
-                            "xid": hex(inst.xid) if inst.xid else None,
-                            "dir": str(inst.widget_dir),
-                            "meta": inst.meta,
-                            "data": inst.data,
-                        }
-                    self._send_json(200, out)
+                    self._send_json(200, shell.snapshot_widgets())
                     return
 
                 if path.startswith("/api/widgets/") and path.endswith("/state"):
@@ -730,10 +811,11 @@ class DwmShell:
                     ctype, _ = mimetypes.guess_type(str(target))
                     ctype = ctype or "application/octet-stream"
                     if ctype == "text/html":
-                        inst = shell.widgets.get(wid)
-                        if inst is not None:
+                        with shell._lock:
+                            inst = shell.widgets.get(wid)
+                            bridge_tag = inst.bridge_script_html() if inst is not None else None
+                        if bridge_tag is not None:
                             html_text = data.decode("utf-8", errors="replace")
-                            bridge_tag = inst.bridge_script_html()
                             lower = html_text.lower()
                             head_idx = lower.find("<head>")
                             if head_idx != -1:
@@ -764,7 +846,7 @@ class DwmShell:
                     return
 
                 if path == "/api/reload":
-                    GLib.idle_add(shell.sync_widgets)
+                    shell.schedule_sync()
                     self._send_json(200, {"ok": True})
                     return
 
@@ -813,8 +895,11 @@ class DwmShell:
 
     def run(self) -> None:
         self.sync_widgets()
-        GLib.io_add_watch(self.xdisp.fileno(), GLib.IO_IN, self._on_x_event)
-        GLib.timeout_add(3000, self.sync_widgets)
+        GLib.io_add_watch(
+            self.xdisp.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL,
+            self._on_x_event,
+        )
+        GLib.timeout_add_seconds(3, self._on_periodic_sync)
 
         def _quit(*_args: Any) -> bool:
             self.shutdown()
@@ -827,15 +912,21 @@ class DwmShell:
         Gtk.main()
 
     def shutdown(self) -> None:
+        with self._lock:
+            if self._stopping:
+                return
+            self._stopping = True
+            instances = tuple(self.widgets.values())
+            self.widgets.clear()
+            self.widget_dirs.clear()
         self.log("shutting down")
         try:
             self.httpd.shutdown()
             self.httpd.server_close()
         except Exception:
             pass
-        for inst in list(self.widgets.values()):
+        for inst in instances:
             inst.destroy()
-        self.widgets.clear()
         try:
             self.xdisp.close()
         except Exception:

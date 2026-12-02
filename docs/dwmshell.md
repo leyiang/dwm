@@ -8,7 +8,7 @@
   - `dwmshell` 创建正常的受管理窗口并声明 `DESKTOP` 类型，不再自行维护底层堆叠；
   - `dwm` 统一负责桌面窗口的层级（始终压在普通窗口与 `barwin` 之下）、无边框、不参与平铺、不抢焦点、跨工作区显示、且不污染状态栏 tag 指示与焦点脉冲计数；
   - `dwmcomp` 识别 `DESKTOP` 窗口类型并排除开窗/缩放/关窗冻结，同时以 `PictOpOver` 合成圆角透明卡片。
-- **文件夹热加载**：直接往 `~/.config/dwmshell/widgets/` 放一个包含 `widget.json` 和 `index.html` 的目录，1 秒内自动生效，编辑立即热刷新。
+- **文件夹热加载**：直接往 `~/.config/dwmshell/widgets/` 放一个包含 `widget.json` 和 `index.html` 的目录，按约 3 秒的周期自动检查变化并刷新。API 写入会立即安排主线程同步，不必等待周期检查。签名扫描跳过 `.git` 和 `node_modules`，这两个目录内部的文件变化不触发热刷新。
 - **本地 HTTP API（适合脚本与 AI Agent）**：默认监听 `http://127.0.0.1:17777`，可动态创建/更新/推送数据/删除小组件。
 
 ## 启动
@@ -80,3 +80,23 @@
 - `window.dwmshell.loadState()` / `window.dwmshell.saveState(obj)`：持久化小组件交互状态到 `~/.local/state/dwmshell/<id>.json`
 - `window.dwmshell.getSystem()`：获取 CPU / 内存 / 负载 / 运行时间
 - `document.documentElement.classList.contains('dwmshell-occupied')`：当桌面有活动窗口时自动加上该 class，可做柔和变暗
+
+## 同步调度与线程约定
+
+- `sync_widgets()` 只执行同步逻辑，返回 `None`，不直接注册为 GLib 事件源。
+- 周期检查通过 `GLib.timeout_add_seconds(3, _on_periodic_sync)` 注册，回调返回 `GLib.SOURCE_CONTINUE`。
+- 创建/更新、删除和 `/api/reload` 统一调用 `schedule_sync()`。尚未执行的请求合并为一个 idle 回调；回调在同步前清除待执行标志，因此同步期间到达的新写入会再安排一轮。一次性回调返回 `GLib.SOURCE_REMOVE`，避免 idle 无限扫描目录并占满 CPU。
+- 小组件注册表和供 HTTP 使用的元数据由同一把锁保护，列表响应在锁内生成独立快照，HTML bridge 也在锁内读取状态。GTK/WebKit 的创建、销毁、加载和脚本执行在主线程、锁外执行；新小组件先登记，再加载 HTML，确保首次请求可以注入 bridge。
+- X11 事件监听同时处理 `IO_IN`、`IO_HUP`、`IO_ERR`、`IO_NVAL`。断连条件或读取异常会记录错误并移除监听，避免反复异常；此处不自动重连。关闭后不再执行待同步任务。
+
+为保持桌面 32-bit ARGB 透明窗口的稳定性，继续使用 `HardwareAccelerationPolicy.NEVER`，并默认设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`。
+
+## 回归检查
+
+安装运行 `dwmshell` 所需的 Python GI、GTK3、WebKit2 typelib（4.1 或 4.0）和 python-xlib 后执行：
+
+```sh
+/usr/bin/python3 tests/dwmshell-runtime.py
+```
+
+测试使用真实 GLib 主上下文和本地 HTTP 服务，不创建 GTK 窗口、不连接 X Server。覆盖 API 一次性同步、并发请求合并、同步期间新写入、周期扫描保留、关闭后丢弃任务、HTTP 快照一致性、GTK 操作锁范围、依赖目录排除以及 X11 断连处理。
