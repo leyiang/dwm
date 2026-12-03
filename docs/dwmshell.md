@@ -19,6 +19,14 @@
 
 如果不想加载内置示例小组件（`aqi` / `todo` / `system`），加 `--no-builtin`。`aqi` 小组件会由 `dwmshell` 后端从仓库根目录或 `~/.config/dwmshell/.env` 读取 `aqi_token`，前端不暴露密钥。
 
+内置 `todo` 已接入云端待办 `https://todo.xunzhang.top/device/v1`。Python 后端读取本机 `TODO_TOKEN`，通过 Bearer 请求转发；HTML/JS、URL、日志不含 Token。配置优先级为进程环境变量、`~/.config/dwmshell/.env`、仓库根目录 `.env`、当前目录 `.env`，最后是仓库根目录 `.todo-private.properties`（字段同为 `TODO_TOKEN`）。私密文件应为 `0600`；`.env` 和 `.todo-private.properties` 均已被 Git 忽略。运行时只读本机配置，不调用 SSH。更换 Token 后下次请求即生效。
+
+Todo 按网页选中的日期范围展示云端标题、任务及 `display` 样式，保留服务端排序；每分钟自动刷新，也可点击 `↻`。点击任务提交明确的 `done` 状态；点击 `＋` 输入标题及范围内的北京时间日期后新增。旧示例数据和本地 `todo.json` 不会上传。当前范围外的新增、编辑标题/日期、删除、历史查询和展示设置仍通过网页操作。
+
+断网时保留本次页面已加载的清单并提示同步失败；北京时间跨日后隐藏旧清单，待同步成功再显示。写入期间禁用交互，不在后台自动重放写请求；新增未确认时必须先刷新核对，避免重复创建。没有离线新增、持久缓存或离线勾选队列。
+
+本地代理接口是 `GET /api/todo/state`、`POST /api/todo/tasks` 和 `PATCH /api/todo/tasks/<id>`，请求字段与设备 API 相同。写入要求 `Content-Type: application/json`，浏览器请求还须同源；不向浏览器提供共享 Token。
+
 ## 添加自定义小组件（无需改代码、无需重启）
 
 在 `~/.config/dwmshell/widgets/sleep/` 新建两个文件：

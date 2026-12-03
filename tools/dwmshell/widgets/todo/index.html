@@ -3,139 +3,278 @@
 <head>
 <meta charset="utf-8" />
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    width: 100%; height: 100%;
-    background: transparent;
-    overflow: hidden;
+    width: 100%; height: 100%; background: transparent; overflow: hidden;
     font-family: -apple-system, BlinkMacSystemFont, "Noto Sans CJK SC", "Segoe UI", sans-serif;
+    color: #f4f5f8; color-scheme: dark;
   }
+  [hidden] { display: none !important; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .5; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #7cb8ff; outline-offset: 1px; }
   .card {
-    width: 100%; height: 100%;
-    padding: 16px 18px;
-    border-radius: 20px;
-    background: rgba(28, 30, 36, 0.80);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #f4f5f8;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    transition: opacity 220ms ease;
+    --font-scale: 1; --row-scale: 1; --padding-x: 10px;
+    --padding-top: 6px; --padding-bottom: 4px; --inset: 0px;
+    width: calc(100% - var(--inset) * 2); height: calc(100% - var(--inset) * 2);
+    margin: var(--inset);
+    padding: var(--padding-top) var(--padding-x) var(--padding-bottom);
+    border-radius: 20px; background: rgba(28, 30, 36, .80);
+    border: 1px solid rgba(255, 255, 255, .14);
+    display: flex; flex-direction: column; gap: 5px;
+    font-size: calc(13px * var(--font-scale)); transition: opacity 220ms ease;
   }
-  html.dwmshell-occupied .card { opacity: 0.72; }
-  .header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-  .title {
-    font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: #7cb8ff;
-  }
-  .count {
-    font-size: 12px;
-    color: rgba(244, 245, 248, 0.6);
-    font-variant-numeric: tabular-nums;
-  }
-  .list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    overflow-y: auto;
-  }
+  html.dwmshell-occupied .card { opacity: .72; }
+  .header { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .title { flex: 1; min-width: 0; font-weight: 700; color: #7cb8ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .count { font-size: 11px; color: #a6aab3; font-variant-numeric: tabular-nums; }
+  .action { border: 0; border-radius: 6px; background: rgba(255, 255, 255, .07); padding: 2px 6px; }
+  .range { font-size: 10px; color: #a6aab3; flex-shrink: 0; }
+  .list { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 5px; overflow-y: auto; }
   .item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 11px;
-    background: rgba(255, 255, 255, 0.06);
-    cursor: pointer;
-    transition: background 140ms ease;
+    display: flex; align-items: center; gap: 8px; flex-shrink: 0; width: 100%; text-align: left;
+    padding: calc(6px * var(--row-scale)) 8px; border: 0; border-radius: 9px;
+    background: rgba(255, 255, 255, .06); line-height: calc(1.3 * var(--row-scale));
   }
-  .item:hover { background: rgba(255, 255, 255, 0.12); }
+  .item:hover { background: rgba(255, 255, 255, .12); }
   .box {
-    width: 16px; height: 16px;
-    border-radius: 5px;
-    border: 1.5px solid rgba(255, 255, 255, 0.45);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    font-size: 11px;
-    font-weight: 700;
-    color: #fff;
+    width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid #a6aab3;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 11px;
   }
-  .item.done .box {
-    background: #007cff;
-    border-color: #007cff;
-  }
-  .label {
-    font-size: 13px;
-    line-height: 1.3;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .item.done .label {
-    text-decoration: line-through;
-    color: rgba(244, 245, 248, 0.45);
-  }
+  .item.done .box { background: #007cff; border-color: #007cff; }
+  .label { min-width: 0; overflow-wrap: anywhere; }
+  .date { display: block; font-size: 10px; color: #a6aab3; }
+  .item.done .label { text-decoration: line-through; color: #92959e; }
+  .status { font-size: 10px; line-height: 1.3; color: #a6aab3; flex-shrink: 0; overflow-wrap: anywhere; }
+  .status.error { color: #ffbd9e; }
+  form { flex: 1; min-height: 0; overflow-y: auto; }
+  input { min-width: 0; padding: 5px 6px; border: 1px solid #626875; border-radius: 6px; background: #23262d; user-select: text; }
+  #new-title { width: 100%; margin-bottom: 6px; }
+  .form-row { display: flex; gap: 6px; align-items: center; }
+  #due-date { flex: 1; width: 0; font-size: 11px; }
+  .submit { padding: 5px 8px; background: #20518c; }
+  .empty { padding: 10px 0; color: #a6aab3; }
 </style>
 </head>
 <body>
-  <div class="card">
+  <div class="card" id="card">
     <div class="header">
-      <span class="title">TODAY · TASKS</span>
-      <span class="count" id="count">0/0</span>
+      <span class="title" id="title">云端待办</span>
+      <span class="count" id="count">—</span>
+      <button class="action" id="refresh" type="button" title="刷新待办" aria-label="刷新待办">↻</button>
+      <button class="action" id="add" type="button" title="新增任务" aria-label="新增任务" aria-expanded="false" disabled>＋</button>
     </div>
+    <div class="range" id="range">读取网页展示配置…</div>
     <div class="list" id="list"></div>
+    <form id="form" hidden>
+      <input id="new-title" aria-label="任务标题" placeholder="新增任务" maxlength="200" required />
+      <div class="form-row">
+        <input id="due-date" type="date" aria-label="安排日期（北京时间）" required />
+        <button class="action submit" id="submit" type="submit">添加</button>
+      </div>
+    </form>
+    <div class="status" id="status" role="status" aria-live="polite">正在同步…</div>
   </div>
   <script>
-    let items = [];
+    const el = id => document.getElementById(id);
+    let state = null;
+    let busy = false;
+    let needsCheck = false;
+    const beijingClock = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+    });
+
+    function beijingDate() {
+      const parts = Object.fromEntries(beijingClock.formatToParts(new Date()).map(p => [p.type, p.value]));
+      return `${parts.year}-${parts.month}-${parts.day}`;
+    }
+
+    function status(text, error = false) {
+      el('status').textContent = text;
+      el('status').classList.toggle('error', error);
+    }
+
+    function closeForm() {
+      el('form').hidden = true;
+      el('list').hidden = false;
+      el('add').textContent = '＋';
+      el('add').setAttribute('aria-expanded', 'false');
+      el('add').setAttribute('aria-label', '新增任务');
+      el('add').title = '新增任务';
+    }
+
+    function expireState() {
+      if (state && state.server_date !== beijingDate()) {
+        state = null;
+        closeForm();
+        el('title').textContent = '云端待办';
+        el('range').textContent = '北京时间日期已变更';
+        status('等待同步新的展示范围', true);
+        render();
+      }
+    }
 
     function render() {
-      const list = document.getElementById('list');
-      list.innerHTML = '';
-      let done = 0;
-      for (const item of items) {
-        if (item.done) done++;
-        const row = document.createElement('div');
-        row.className = 'item' + (item.done ? ' done' : '');
-        row.dataset.id = item.id;
-        row.innerHTML = `<span class="box">${item.done ? '✓' : ''}</span><span class="label"></span>`;
-        row.querySelector('.label').textContent = item.text;
-        row.addEventListener('click', async () => {
-          item.done = !item.done;
-          render();
-          await window.dwmshell.saveState({ items });
-        });
-        list.appendChild(row);
-      }
-      document.getElementById('count').textContent = `${done}/${items.length}`;
-    }
-
-    async function init() {
-      const saved = await window.dwmshell.loadState();
-      const initial = window.dwmshell.getData();
-      if (saved && Array.isArray(saved.items) && saved.items.length > 0) {
-        items = saved.items;
-      } else if (initial && Array.isArray(initial.items)) {
-        items = initial.items.map(x => ({ ...x }));
-      }
-      render();
-
-      window.dwmshell.onData(async (d) => {
-        if (d && Array.isArray(d.items)) {
-          items = d.items.map(x => ({ ...x }));
-          render();
-          await window.dwmshell.saveState({ items });
+      const list = el('list');
+      const scrollTop = list.scrollTop;
+      list.replaceChildren();
+      if (state) {
+        const tasks = state.tasks;
+        el('title').textContent = state.window.title || '待办';
+        el('title').title = el('title').textContent;
+        el('range').textContent = state.window.start === state.window.end
+          ? `${state.window.start} · 北京时间` : `${state.window.start} ～ ${state.window.end}`;
+        el('count').textContent = `${tasks.filter(t => t.done).length}/${tasks.length}`;
+        const display = state.display || {};
+        for (const [key, fallback] of Object.entries({font_scale: 1, row_scale: 1, padding_x: 10, padding_top: 0, padding_bottom: 4, inset: 0})) {
+          const scale = key.endsWith('scale');
+          const value = Number.isFinite(display[key]) ? Math.max(scale ? .8 : 0, Math.min(scale ? 1.5 : 20, display[key])) : fallback;
+          el('card').style.setProperty(`--${key.replaceAll('_', '-')}`, `${value}${scale ? '' : 'px'}`);
         }
-      });
+        for (const task of tasks) {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'item' + (task.done ? ' done' : '');
+          row.dataset.id = task.id;
+          row.setAttribute('role', 'checkbox');
+          row.setAttribute('aria-checked', String(task.done));
+          row.disabled = busy;
+          const box = document.createElement('span');
+          box.className = 'box';
+          box.textContent = task.done ? '✓' : '';
+          box.setAttribute('aria-hidden', 'true');
+          const label = document.createElement('span');
+          label.className = 'label';
+          label.textContent = task.title;
+          if (state.window.start !== state.window.end) {
+            const date = document.createElement('span');
+            date.className = 'date';
+            date.textContent = task.due_date;
+            label.appendChild(date);
+          }
+          row.append(box, label);
+          row.addEventListener('click', () => mutate('PATCH', `/tasks/${task.id}`, {done: !task.done}));
+          list.appendChild(row);
+        }
+        if (!tasks.length) {
+          const empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = '当前范围暂无任务';
+          list.appendChild(empty);
+        }
+        const date = el('due-date');
+        date.min = state.window.start;
+        date.max = state.window.end;
+        if (!date.value || date.value < date.min || date.value > date.max) {
+          date.value = state.server_date < date.min ? date.min : state.server_date > date.max ? date.max : state.server_date;
+        }
+      } else {
+        el('count').textContent = '—';
+      }
+      el('refresh').disabled = busy;
+      el('add').disabled = busy || !state;
+      el('submit').disabled = busy || !state || needsCheck;
+      el('new-title').disabled = busy;
+      el('due-date').disabled = busy;
+      list.scrollTop = scrollTop;
     }
-    init();
+
+    async function request(method, route, body) {
+      let response;
+      try {
+        response = await fetch('/api/todo' + route, {
+          method, cache: 'no-store',
+          ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {})
+        });
+      } catch (_) {
+        throw new Error('无法连接待办服务，请稍后刷新');
+      }
+      let data;
+      try {
+        data = await response.json();
+      } catch (_) {
+        throw new Error(response.status === 404 ? '待办接口尚未加载，请重启 dwmshell' : '待办服务返回无效数据，请刷新');
+      }
+      if (!response.ok) throw Object.assign(new Error(data.error || '待办服务暂时不可用'), {status: response.status});
+      return data;
+    }
+
+    async function loadState() {
+      const next = await request('GET', '/state');
+      if (next.server_date !== beijingDate()) throw new Error('服务日期与本机北京时间不符，请检查系统时间');
+      state = next;
+      needsCheck = false;
+      status('已同步 · 每分钟自动刷新');
+    }
+
+    async function refresh() {
+      expireState();
+      if (busy) return;
+      busy = true;
+      status('正在同步…');
+      render();
+      try {
+        await loadState();
+      } catch (error) {
+        status(`${error.message || '同步失败'}${state ? ' · 显示上次结果' : ''}`, true);
+      } finally {
+        busy = false;
+        expireState();
+        render();
+      }
+    }
+
+    async function mutate(method, route, body) {
+      expireState();
+      if (busy || !state || (method === 'POST' && needsCheck)) return;
+      busy = true;
+      status('正在保存…');
+      render();
+      let saved = false;
+      try {
+        await request(method, route, body);
+        saved = true;
+        if (method === 'POST') {
+          el('new-title').value = '';
+          closeForm();
+        }
+        await loadState();
+      } catch (error) {
+        if (method === 'POST' && !saved && !(error.status >= 400 && error.status < 500)) {
+          needsCheck = true;
+          closeForm();
+          status('新增未确认，请刷新核对清单后再提交，避免重复', true);
+        } else {
+          status(saved ? '已保存，刷新失败；请刷新查看最新清单' : `${error.message || '保存未确认'}，请刷新核对`, true);
+        }
+      } finally {
+        busy = false;
+        expireState();
+        render();
+      }
+    }
+
+    el('refresh').addEventListener('click', refresh);
+    el('add').addEventListener('click', () => {
+      if (!el('form').hidden) { closeForm(); return; }
+      el('form').hidden = false;
+      el('list').hidden = true;
+      el('add').textContent = '×';
+      el('add').setAttribute('aria-expanded', 'true');
+      el('add').setAttribute('aria-label', '取消新增');
+      el('add').title = '取消新增';
+      el('new-title').focus();
+    });
+    el('form').addEventListener('submit', event => {
+      event.preventDefault();
+      const title = el('new-title').value.trim();
+      if (title) mutate('POST', '/tasks', {title, due_date: el('due-date').value});
+    });
+    window.addEventListener('online', refresh);
+    refresh();
+    setInterval(refresh, 60000);
+    setInterval(expireState, 1000);
   </script>
 </body>
 </html>

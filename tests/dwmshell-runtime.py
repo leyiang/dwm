@@ -9,6 +9,7 @@ import threading
 import types
 import unittest
 from unittest.mock import Mock, patch
+import urllib.error
 import urllib.request
 
 spec = importlib.util.spec_from_file_location(
@@ -344,6 +345,108 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse((self.shell.user_widgets_dir / 'probe').exists())
         self.drain()
         self.shell.sync_widgets.assert_not_called()
+
+    def test_todo_proxy_uses_bearer_header_and_explicit_done(self):
+        state = {'server_date': '2026-12-04', 'window': {'title': '待办'}, 'tasks': []}
+        cases = [('GET', '/state', None, state, 200),
+                 ('POST', '/tasks', {'title': '练琴', 'due_date': '2026-12-04'}, {'id': 7}, 201),
+                 ('PATCH', '/tasks/7', {'done': False}, {'id': 7, 'done': False}, 200)]
+        for method, route, payload, result, code in cases:
+            with self.subTest(method=method):
+                response = Mock(status=code)
+                response.read.return_value = json.dumps(result).encode()
+                opener = Mock()
+                opener.open.return_value.__enter__ = Mock(return_value=response)
+                opener.open.return_value.__exit__ = Mock(return_value=False)
+                with patch.object(shell_module, 'load_env_value', return_value='private-token'), \
+                     patch.object(urllib.request, 'build_opener', return_value=opener):
+                    self.assertEqual(self.shell.todo_request(method, route, payload), (code, result))
+                request = opener.open.call_args.args[0]
+                self.assertEqual(request.full_url, 'https://todo.xunzhang.top/device/v1' + route)
+                self.assertEqual(request.get_header('Authorization'), 'Bearer private-token')
+                self.assertEqual(request.method, method)
+                self.assertNotIn('private-token', request.full_url)
+                self.assertEqual(json.loads(request.data) if request.data else None, payload)
+
+    def test_todo_proxy_errors_never_echo_credentials_or_upstream_body(self):
+        for error, expected in [
+            (urllib.error.HTTPError('private-token', 401, 'private-token', {}, None), 401),
+            (urllib.error.HTTPError('private-token', 302, 'redirect', {}, None), 502),
+            (urllib.error.URLError('private-token'), 502),
+        ]:
+            with self.subTest(error=error), \
+                 patch.object(shell_module, 'load_env_value', return_value='private-token'), \
+                 patch.object(urllib.request, 'build_opener') as opener:
+                opener.return_value.open.side_effect = error
+                code, data = self.shell.todo_request('GET', '/state')
+                self.assertEqual(code, expected)
+                self.assertNotIn('private-token', json.dumps(data))
+
+    def test_todo_rejects_invalid_or_unsupported_writes_before_network(self):
+        cases = [('PATCH', '/tasks/7', {'done': 'false'}),
+                 ('PATCH', '/tasks/7', {'done': True, 'title': '不允许修改'}),
+                 ('PATCH', '/tasks/7/../../settings', {'done': True}),
+                 ('PATCH', '/tasks/１２', {'done': True}),
+                 ('POST', '/tasks', {'title': ' ', 'due_date': '2026-12-04'}),
+                 ('POST', '/tasks', ['title']),
+                 ('DELETE', '/tasks/7', None), ('GET', '/settings', None)]
+        with patch.object(urllib.request, 'build_opener') as opener:
+            for method, route, payload in cases:
+                with self.subTest(method=method, route=route, payload=payload):
+                    self.assertIn(self.shell.todo_request(method, route, payload)[0], (400, 404))
+            opener.assert_not_called()
+
+    def test_todo_missing_token_and_invalid_state(self):
+        with patch.object(shell_module, 'load_env_value', return_value=''):
+            self.assertEqual(self.shell.todo_request('GET', '/state')[0], 503)
+        response = Mock(status=200)
+        response.read.return_value = b'{"tasks": []}'
+        with patch.object(shell_module, 'load_env_value', return_value='private-token'), \
+             patch.object(urllib.request, 'build_opener') as opener:
+            opener.return_value.open.return_value.__enter__ = Mock(return_value=response)
+            opener.return_value.open.return_value.__exit__ = Mock(return_value=False)
+            self.assertEqual(self.shell.todo_request('GET', '/state')[0], 502)
+
+    def test_todo_http_routes_and_cross_origin_write_guard(self):
+        url = self.start_http()
+        self.shell.todo_request = Mock(return_value=(200, {'tasks': []}))
+        for method, route, payload, upstream in [
+            ('GET', '/state', None, ('GET', '/state')),
+            ('POST', '/tasks', {'title': '练琴', 'due_date': '2026-12-04'}, ('POST', '/tasks')),
+            ('PATCH', '/tasks/7', {'done': True}, ('PATCH', '/tasks/7')),
+        ]:
+            request = urllib.request.Request(
+                url + '/api/todo' + route, method=method,
+                data=json.dumps(payload).encode() if payload else None,
+                headers={'Content-Type': 'application/json', 'Origin': url})
+            with urllib.request.urlopen(request, timeout=2) as response:
+                self.assertEqual(json.load(response), {'tasks': []})
+            self.shell.todo_request.assert_called_with(*upstream, *([payload] if payload else []))
+        self.shell.todo_request.reset_mock()
+        for headers in [
+            {'Content-Type': 'application/json', 'Origin': 'https://untrusted.example'},
+            {'Content-Type': 'text/plain'},
+            {'Content-Type': 'application/json', 'Host': 'untrusted.example'},
+        ]:
+            for method, route in [('POST', '/tasks'), ('PATCH', '/tasks/7')]:
+                with self.subTest(headers=headers, method=method):
+                    request = urllib.request.Request(url + '/api/todo' + route, method=method,
+                                                     data=b'{}', headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        urllib.request.urlopen(request, timeout=2)
+                    self.assertEqual(error.exception.code, 403)
+        self.shell.todo_request.assert_not_called()
+
+    def test_todo_reads_local_private_file_with_env_precedence(self):
+        private = self.shell.state_dir / '.todo-private.properties'
+        private.write_text('# device credential\nTODO_TOKEN=file-token\n')
+        with patch.dict(shell_module.os.environ, {}, clear=True), \
+             patch.object(shell_module, 'REPO_ROOT', self.shell.state_dir), \
+             patch.object(Path, 'home', return_value=self.shell.state_dir), \
+             patch.object(Path, 'cwd', return_value=self.shell.state_dir):
+            self.assertEqual(shell_module.load_env_value('TODO_TOKEN', (private,)), 'file-token')
+            with patch.dict(shell_module.os.environ, {'TODO_TOKEN': 'env-token'}):
+                self.assertEqual(shell_module.load_env_value('TODO_TOKEN', (private,)), 'env-token')
 
 
 if __name__ == '__main__':

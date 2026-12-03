@@ -11,3 +11,4 @@ vm-artifacts
 dwm-qemu
 tools/dwmcomp
 .env
+.todo-private.properties

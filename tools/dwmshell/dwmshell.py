@@ -56,7 +56,7 @@ DEFAULT_USER_WIDGETS_DIR = Path.home() / ".config" / "dwmshell" / "widgets"
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "dwmshell"
 
 
-def load_env_value(key: str) -> str:
+def load_env_value(key: str, extra_paths: tuple[Path, ...] = ()) -> str:
     """Look up a secret/config key from process env or .env files."""
     val = os.environ.get(key) or os.environ.get(key.upper())
     if val:
@@ -65,6 +65,7 @@ def load_env_value(key: str) -> str:
         Path.home() / ".config" / "dwmshell" / ".env",
         REPO_ROOT / ".env",
         Path.cwd() / ".env",
+        *extra_paths,
     ]
     for path in candidates:
         if not path.is_file():
@@ -627,6 +628,59 @@ class DwmShell:
             return 200, data
         return 502, {"error": "invalid upstream json"}
 
+    def todo_request(self, method: str, route: str, payload: Any = None) -> tuple[int, dict[str, Any]]:
+        """Proxy the device API; credentials never enter widget HTML or responses."""
+        if method == "POST" and route == "/tasks":
+            if (not isinstance(payload, dict) or set(payload) != {"title", "due_date"}
+                    or not isinstance(payload["title"], str) or not payload["title"].strip()
+                    or not isinstance(payload["due_date"], str)):
+                return 400, {"error": "请填写任务标题和安排日期"}
+        elif method == "PATCH" and route.startswith("/tasks/"):
+            task_id = route.removeprefix("/tasks/")
+            if (not task_id.isascii() or not task_id.isdigit() or not 1 <= len(task_id) <= 18
+                    or not isinstance(payload, dict) or set(payload) != {"done"}
+                    or type(payload["done"]) is not bool):
+                return 400, {"error": "任务 ID 或完成状态无效"}
+        elif method != "GET" or route != "/state":
+            return 404, {"error": "不支持的待办操作"}
+
+        token = load_env_value("TODO_TOKEN", (REPO_ROOT / ".todo-private.properties",))
+        if not token:
+            return 503, {"error": "未配置 TODO_TOKEN，请检查本机私密配置"}
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json",
+                   "User-Agent": "dwmshell/1.0"}
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request("https://todo.xunzhang.top/device/v1" + route,
+                                     data=body, headers=headers, method=method)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        try:
+            with urllib.request.build_opener(NoRedirect).open(req, timeout=10) as response:
+                data = json.loads(response.read().decode("utf-8"))
+                status = response.status
+            if not isinstance(data, dict):
+                raise ValueError("invalid upstream json")
+            if method == "GET" and (not isinstance(data.get("tasks"), list)
+                                        or not isinstance(data.get("window"), dict)
+                                        or not isinstance(data.get("server_date"), str)):
+                raise ValueError("invalid todo state")
+            return status, data
+        except urllib.error.HTTPError as exc:
+            messages = {400: "输入无效，请检查标题、日期及当前展示范围",
+                        401: "待办认证失败，请检查 TODO_TOKEN", 403: "待办访问被拒绝",
+                        404: "任务不存在或已删除，请刷新", 409: "任务已变化，请刷新后重试"}
+            return (exc.code if exc.code in messages else 502,
+                    {"error": messages.get(exc.code, "待办服务暂时不可用")})
+        except Exception:
+            # Do not log request objects, headers, or upstream response bodies.
+            return 502, {"error": "无法连接待办服务，请稍后刷新"}
+
     def _state_file(self, wid: str) -> Path:
         return self.state_dir / f"{wid}.json"
 
@@ -748,6 +802,17 @@ class DwmShell:
                 raw = self.rfile.read(min(length, 2 * 1024 * 1024))
                 return json.loads(raw.decode("utf-8"))
 
+            def _todo_write_allowed(self) -> bool:
+                # Keep browser pages from using the localhost credential proxy.
+                hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+                host = self.headers.get("Host", "")
+                origin = self.headers.get("Origin")
+                if (host not in hosts or (origin is not None and origin != f"http://{host}")
+                        or self.headers.get_content_type() != "application/json"):
+                    self._send_json(403, {"error": "待办写入仅允许本机同源 JSON 请求"})
+                    return False
+                return True
+
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
@@ -766,6 +831,11 @@ class DwmShell:
                     qs = urllib.parse.parse_qs(parsed.query)
                     force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
                     status, data = shell.get_aqi_snapshot(force_refresh=force)
+                    self._send_json(status, data)
+                    return
+
+                if path == "/api/todo/state":
+                    status, data = shell.todo_request("GET", "/state")
                     self._send_json(status, data)
                     return
 
@@ -839,10 +909,17 @@ class DwmShell:
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
+                if path == "/api/todo/tasks" and not self._todo_write_allowed():
+                    return
                 try:
                     payload = self._read_json_body()
                 except Exception as exc:
                     self._send_json(400, {"error": f"invalid json: {exc}"})
+                    return
+
+                if path == "/api/todo/tasks":
+                    status, data = shell.todo_request("POST", "/tasks", payload)
+                    self._send_json(status, data)
                     return
 
                 if path == "/api/reload":
@@ -876,6 +953,21 @@ class DwmShell:
                     return
 
                 self._send_json(404, {"error": "not found"})
+
+            def do_PATCH(self) -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                if not path.startswith("/api/todo/tasks/"):
+                    self._send_json(404, {"error": "not found"})
+                    return
+                if not self._todo_write_allowed():
+                    return
+                try:
+                    payload = self._read_json_body()
+                except Exception:
+                    self._send_json(400, {"error": "invalid json"})
+                    return
+                status, data = shell.todo_request("PATCH", path.removeprefix("/api/todo"), payload)
+                self._send_json(status, data)
 
             def do_DELETE(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
