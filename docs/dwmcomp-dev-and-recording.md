@@ -24,6 +24,7 @@
 核心代码集中在 `tools/dwmcomp.c`（基于 `XComposite`、`XDamage`、`XFixes`、`XRender`、`XShape`）：
 
 - **双缓冲离屏合成**：通过 `XCompositeRedirectSubwindows(..., CompositeRedirectManual)` 接管子窗口，渲染至离屏 `back_pic`，最后单次 `XRenderComposite` 呈现到 Composite Overlay Window（并把 Overlay 的 `ShapeInput` 设为空区域以透传所有鼠标事件）。
+- **合成器发现协议**：同时持有标准的 `_NET_WM_CM_Sn` 和供 `dwm` 使用的 `_DWM_COMP_Sn` selection（`n` 为 X screen 编号），并发送标准 `MANAGER` 通知。Chrome 等客户端据此启用 ARGB 透明窗口；仅有自定义标记时，客户端可能回退为不透明的拖拽预览。启动时拒绝已有合成器，丢失 selection 时退出，销毁持有窗口时自动释放自己的 selection。
 - **壁纸与异形窗口支持**：
   - 读取 root 的 `_XROOTPMAP_ID` / `ESETROOT_PMAP_ID`（设置 `RepeatNormal`）绘制桌面壁纸；
   - 对每个窗口应用 `XFixesCreateRegionFromWindow(..., WindowRegionBounding)` 裁剪，兼容 `dwm` 的 XShape 蓝色点阵 `focusoverlay` 等异形窗口。
@@ -52,6 +53,14 @@ make dwmcomp
 ```
 
 产物位于 `tools/dwmcomp`（已加入 `.gitignore`，不会提交到 Git）。`Makefile` 会在链接前先 `rm -f tools/dwmcomp`，因此即使宿主机当前正在运行旧版 `dwmcomp`，重新编译也不会报 `Text file busy`。
+
+合成器发现协议的回归检查（需要 `Xvfb` 和 `python3-xlib`）：
+
+```sh
+python3 tests/dwmcomp-selection.py
+```
+
+测试在独立的 Xvfb 显示器中验证两个 selection、`MANAGER` 通知、重复启动保护和退出清理，不连接当前桌面，也不操作鼠标或 Chrome。
 
 ### 3.3 宿主机热启动与日志调试
 

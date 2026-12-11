@@ -87,6 +87,7 @@ static Picture root_tile = None;
 static Atom atom_xrootpmap;
 static Atom atom_esetroot;
 static Atom atom_dwmcomp;
+static Atom atom_cm_selection;
 static Atom atom_focus_pulse;
 static Atom atom_wm_window_type;
 static Atom atom_wm_window_type_desktop;
@@ -984,6 +985,11 @@ process_event(XEvent *ev)
 	}
 
 	switch (ev->type) {
+	case SelectionClear:
+		if (ev->xselectionclear.selection == atom_cm_selection ||
+		    ev->xselectionclear.selection == atom_dwmcomp)
+			running = 0;
+		break;
 	case CreateNotify:
 		add_win(ev->xcreatewindow.window, 0);
 		break;
@@ -1078,6 +1084,8 @@ main(int argc, char **argv)
 		char cm_name[64];
 		snprintf(cm_name, sizeof(cm_name), "_DWM_COMP_S%d", scr);
 		atom_dwmcomp = XInternAtom(dpy, cm_name, False);
+		snprintf(cm_name, sizeof(cm_name), "_NET_WM_CM_S%d", scr);
+		atom_cm_selection = XInternAtom(dpy, cm_name, False);
 	}
 	atom_focus_pulse = XInternAtom(dpy, "_DWM_FOCUS_PULSE", False);
 	atom_wm_window_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
@@ -1091,9 +1099,24 @@ main(int argc, char **argv)
 	}
 
 	XGrabServer(dpy);
+	if (XGetSelectionOwner(dpy, atom_cm_selection) != None ||
+	    XGetSelectionOwner(dpy, atom_dwmcomp) != None) {
+		XUngrabServer(dpy);
+		fprintf(stderr, "dwmcomp: another compositor is already running\n");
+		XCloseDisplay(dpy);
+		return 1;
+	}
 	cm_win = XCreateWindow(dpy, root, -1, -1, 1, 1, 0,
 	                       CopyFromParent, InputOnly, CopyFromParent, 0, NULL);
-	XSetSelectionOwner(dpy, atom_dwmcomp, cm_win, CurrentTime);
+	/* Use a server timestamp for the standard manager selection and announcement. */
+	XSelectInput(dpy, cm_win, PropertyChangeMask);
+	XChangeProperty(dpy, cm_win, atom_cm_selection, XA_INTEGER, 8,
+	                PropModeReplace, NULL, 0);
+	XEvent timestamp_event;
+	XWindowEvent(dpy, cm_win, PropertyChangeMask, &timestamp_event);
+	Time timestamp = timestamp_event.xproperty.time;
+	XSetSelectionOwner(dpy, atom_dwmcomp, cm_win, timestamp);
+	XSetSelectionOwner(dpy, atom_cm_selection, cm_win, timestamp);
 	XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
 	overlay = XCompositeGetOverlayWindow(dpy, root);
 
@@ -1119,6 +1142,15 @@ main(int argc, char **argv)
 		if (children)
 			XFree(children);
 	}
+	XEvent manager_event = {0};
+	manager_event.xclient.type = ClientMessage;
+	manager_event.xclient.window = root;
+	manager_event.xclient.message_type = XInternAtom(dpy, "MANAGER", False);
+	manager_event.xclient.format = 32;
+	manager_event.xclient.data.l[0] = timestamp;
+	manager_event.xclient.data.l[1] = atom_cm_selection;
+	manager_event.xclient.data.l[2] = cm_win;
+	XSendEvent(dpy, root, False, StructureNotifyMask, &manager_event);
 	XUngrabServer(dpy);
 	XSync(dpy, False);
 
@@ -1180,7 +1212,7 @@ main(int argc, char **argv)
 	while (win_head)
 		destroy_win(win_head->id);
 	if (cm_win != None) {
-		XSetSelectionOwner(dpy, atom_dwmcomp, None, CurrentTime);
+		/* Release our selections without clearing a successor's ownership. */
 		XDestroyWindow(dpy, cm_win);
 	}
 	if (root_tile != None)
