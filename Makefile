@@ -21,7 +21,7 @@ dwm: ${OBJ}
 
 dwmcomp: tools/dwmcomp.c
 	rm -f tools/dwmcomp
-	${CC} -O2 -Wall -Wextra -o tools/dwmcomp tools/dwmcomp.c -lXcomposite -lXdamage -lXfixes -lXrender -lXext -lX11
+	${CC} -O2 -Wall -Wextra -o tools/dwmcomp tools/dwmcomp.c -lXcomposite -lXdamage -lXfixes -lXrender -lXrandr -lXext -lX11
 
 clean:
 	rm -f dwm dwm-qemu tools/dwmcomp ${OBJ} dwm-${VERSION}.tar.gz
