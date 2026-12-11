@@ -23,7 +23,7 @@
 
 核心代码集中在 `tools/dwmcomp.c`（基于 `XComposite`、`XDamage`、`XFixes`、`XRender`、`XShape`）：
 
-- **双缓冲离屏合成**：通过 `XCompositeRedirectSubwindows(..., CompositeRedirectManual)` 接管子窗口，渲染至离屏 `back_pic`，最后单次 `XRenderComposite` 呈现到 Composite Overlay Window（并把 Overlay 的 `ShapeInput` 设为空区域以透传所有鼠标事件）。
+- **双缓冲与局部损伤直通合成**：通过 `XCompositeRedirectSubwindows(..., CompositeRedirectManual)` 接管子窗口。结构切换（开窗/关窗/缩放/堆叠变化）与多窗口/透明叠层走离屏 `back_pic` 双缓冲；稳态单窗纯损伤更新且窗口被 `_NET_WM_OPAQUE_REGION` 或 24-bit Visual 标为全不透明、无异形裁剪且上方无遮挡时，跳过 `XGrabServer`/`back_pic` 拷贝，直接按 `XDamage` 脏区裁剪用 `PictOpSrc` 单次直拷至 Composite Overlay Window，大幅降低高刷视频/弹幕场景下的 Xorg 与 GPU 带宽占用。同时按窗口缓存 `WindowRegionBounding` 并裁剪局部脏区，减少每帧 X11 往返。
 - **合成器发现协议**：同时持有标准的 `_NET_WM_CM_Sn` 和供 `dwm` 使用的 `_DWM_COMP_Sn` selection（`n` 为 X screen 编号），并发送标准 `MANAGER` 通知。Chrome 等客户端据此启用 ARGB 透明窗口；仅有自定义标记时，客户端可能回退为不透明的拖拽预览。启动时拒绝已有合成器，丢失 selection 时退出，销毁持有窗口时自动释放自己的 selection。
 - **壁纸与异形窗口支持**：
   - 读取 root 的 `_XROOTPMAP_ID` / `ESETROOT_PMAP_ID`（设置 `RepeatNormal`）绘制桌面壁纸；
@@ -206,6 +206,7 @@ f_0276 (t=4.583s): left=(28, 33, 41)    mid=(28, 33, 41)    right=(28, 33, 41)  
 
 ## 6. 常见排查（FAQ）
 
+- **先开 Chrome（无合成器）再热启 `dwmcomp` 后视频严重掉帧**：如果 Chrome 启动时桌面尚未存在 `_NET_WM_CM_Sn` 合成器，后续再热启动任意标准合成器（`dwmcomp` 或 `picom` 都会触发），Chrome 在首次弹出右键菜单/拖拽透明预览窗时会因 Chromium X11 + ANGLE-EGL 无法匹配 32-bit 透明配置（`gl_surface_egl.cc: No suitable EGL configs found for initialization.`）而把整进程永久降级为 `gpu_compositing: disabled_software` + CPU 软解。只要**先启动 `dwmcomp` 再启动 Chrome**（正常由 `~/.dwm/autostart.sh` 保证）即可避免；Chrome 在有 `dwmcomp` 环境下启动后，后续热重启 `dwmcomp` 也不会触发降级。
 - **宿主机跑 `dwmcomp` 后桌面壁纸变深灰**：说明当前设壁纸的工具未写入 `_XROOTPMAP_ID` / `ESETROOT_PMAP_ID`，改用 `feh --bg-fill`、`xwallpaper` 或 `hsetroot` 设置壁纸即可实时生效。
 - **修改 `dwmcomp.c` 后如何快速验证**：直接 `make dwmcomp && ./tests/vm-debug.sh flash-repro dwmcomp-lifecycle opt5-dwmcomp-lifecycle.mp4`，无需重新部署 `dwm`。
 - **遇到新应用的特定闪烁怎么排查**：在宿主机或虚机运行 `./tools/dwmcomp -v`，触发闪烁后重点核对：
