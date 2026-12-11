@@ -788,6 +788,7 @@ read_focus_pulse(void)
 		return;
 	}
 
+	Window prev_win = focus_pulse.active ? focus_pulse.win : None;
 	focus_pulse.active = 1;
 	focus_pulse.pending_start = 1;
 	focus_pulse.seq = seq;
@@ -806,6 +807,13 @@ read_focus_pulse(void)
 	focus_pulse.line_height = line_height;
 	focus_pulse.start_ms = 0;
 	focus_pulse.next_frame_ms = 0;
+	if (prev_win != None && prev_win != win) {
+		CompWin *old_pw = find_win(prev_win);
+		if (old_pw)
+			mark_win_dirty(old_pw, 0);
+		else
+			mark_full_dirty(0);
+	}
 	CompWin *pw = find_win(win);
 	if (pw)
 		mark_win_dirty(pw, 0);
@@ -1345,6 +1353,15 @@ paint_all(void)
 		grabbed = 1;
 	}
 
+	long long paint_now = now_ms();
+	if (focus_pulse.active && !focus_pulse.pending_start) {
+		CompWin *pw = find_win(focus_pulse.win);
+		if (!pw || !pw->mapped || pw->a.class == InputOnly || !win_on_screen(pw))
+			cancel_focus_pulse("win-unavailable");
+		else if (paint_now - focus_pulse.start_ms >= (long long)focus_pulse.duration_ms)
+			cancel_focus_pulse("expired");
+	}
+
 	for (CompWin *w = win_head; w; w = w->next) {
 		if (!w->damaged)
 			continue;
@@ -1375,7 +1392,12 @@ paint_all(void)
 		return;
 	}
 
-	long long paint_now = now_ms();
+	XFixesSetRegion(dpy, dirty_reg, NULL, 0);
+	dirty = 0;
+	dirty_full = 0;
+	dirty_reg_nonempty = 0;
+	structural_dirty = 0;
+
 	int pulse_drawn = 0;
 	if (focus_pulse.active && focus_pulse.pending_start) {
 		CompWin *pw = find_win(focus_pulse.win);
@@ -1451,10 +1473,8 @@ paint_all(void)
 		XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, None);
 	}
 
-	if (focus_pulse.active && !focus_pulse.pending_start && !pulse_drawn) {
-		focus_pulse.active = 0;
-		focus_pulse.win = None;
-	}
+	if (focus_pulse.active && !focus_pulse.pending_start && !pulse_drawn)
+		cancel_focus_pulse("not-drawn");
 
 	XFixesSetPictureClipRegion(dpy, overlay_pic, 0, 0, paint_reg);
 	XRenderComposite(dpy, PictOpSrc, back_pic, None, overlay_pic,
@@ -1467,12 +1487,6 @@ paint_all(void)
 	if (grabbed)
 		XUngrabServer(dpy);
 	XFlush(dpy);
-
-	XFixesSetRegion(dpy, dirty_reg, NULL, 0);
-	dirty = 0;
-	dirty_full = 0;
-	dirty_reg_nonempty = 0;
-	structural_dirty = 0;
 }
 
 static void
@@ -1726,7 +1740,7 @@ main(int argc, char **argv)
 
 		long long pace_timeout_us = -1;
 		if (dirty && !frozen) {
-			int can_pace = (!structural_dirty && !dirty_full &&
+			int can_pace = (!structural_dirty && !dirty_full && !dirty_reg_nonempty &&
 			                !focus_pulse.active && min_damage_interval_us > 0);
 			if (can_pace) {
 				long long rem_us = (last_damage_paint_us + min_damage_interval_us) - now_cur_us;
