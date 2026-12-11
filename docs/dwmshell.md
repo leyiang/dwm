@@ -4,10 +4,8 @@
 
 ## 核心特点
 
-- **基于标准 EWMH `_NET_WM_WINDOW_TYPE_DESKTOP` 协作**：
-  - `dwmshell` 创建正常的受管理窗口并声明 `DESKTOP` 类型，不再自行维护底层堆叠；
-  - `dwm` 统一负责桌面窗口的层级（始终压在普通窗口与 `barwin` 之下）、无边框、不参与平铺、不抢焦点、跨工作区显示、且不污染状态栏 tag 指示与焦点脉冲计数；
-  - `dwmcomp` 识别 `DESKTOP` 窗口类型并排除开窗/缩放/关窗冻结，同时以 `PictOpOver` 合成圆角透明卡片。
+- **零侵入 `dwm` / `dwmcomp`**：每个小组件是独立的 32-bit ARGB `override_redirect` 弹出窗口（`Gtk.WindowType.POPUP`），在映射前通过同一 GTK X11 连接先下沉至根窗口栈底再以 `show_unraised()` 映射（无需 `XQueryTree` 轮询，不进入 `dwm` 的 `Monitor.clients`/`Monitor.stack`，不污染 monocle 计数、tag 指示与焦点链，也不会触发 `dwmcomp` 的开窗/缩放冻结）。
+- **屏幕几何自适应与按需键盘焦点**：监听 `Gdk.Screen` 尺寸与显示器变化自动重算锚点坐标；日常点击不抢夺应用焦点，交互表单（如 Todo 新增）可通过 `window.dwmshell.setKeyboardFocus(true/false)` 按需获取并在结束/切窗/销毁时安全归还键盘焦点。
 - **文件夹热加载**：直接往 `~/.config/dwmshell/widgets/` 放一个包含 `widget.json` 和 `index.html` 的目录，按约 3 秒的周期自动检查变化并刷新。API 写入会立即安排主线程同步，不必等待周期检查。签名扫描跳过 `.git` 和 `node_modules`，这两个目录内部的文件变化不触发热刷新。
 - **本地 HTTP API（适合脚本与 AI Agent）**：默认监听 `http://127.0.0.1:17777`，可动态创建/更新/推送数据/删除小组件。
 
@@ -87,6 +85,7 @@ Todo 按网页选中的日期范围展示云端标题、任务及 `display` 样�
 - `window.dwmshell.onData(fn)` / `window.dwmshell.getData()`：接收实时推送数据
 - `window.dwmshell.loadState()` / `window.dwmshell.saveState(obj)`：持久化小组件交互状态到 `~/.local/state/dwmshell/<id>.json`
 - `window.dwmshell.getSystem()`：获取 CPU / 内存 / 负载 / 运行时间
+- `window.dwmshell.setKeyboardFocus(active)`：按需申请或归还 X11 键盘焦点（用于表单编辑，结束或失焦时自动安全恢复）
 - `document.documentElement.classList.contains('dwmshell-occupied')`：当桌面有活动窗口时自动加上该 class，可做柔和变暗
 
 ## 同步调度与线程约定

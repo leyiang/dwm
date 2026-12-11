@@ -3,10 +3,14 @@
 dwmshell - Lightweight Desktop Widget Shell for dwm + dwmcomp.
 
 Design principles:
-- Standard EWMH desktop windows (_NET_WM_WINDOW_TYPE_DESKTOP): dwm owns window
-  stacking, borderless placement, no-focus behavior, and cross-workspace visibility.
+- Zero changes to dwm: each widget is an override_redirect ARGB popup window
+  that lowers itself before mapping (via Gdk.Window.lower + show_unraised),
+  staying strictly below all normal windows and barwin without entering dwm's
+  client/stack lists or polling XQueryTree.
 - Works seamlessly with dwmcomp (32-bit ARGB transparency via PictOpOver;
-  desktop windows are excluded from dwmcomp's map/resize freeze).
+  override_redirect windows never trigger dwmcomp's map/resize freeze).
+- Opt-in keyboard focus handoff for interactive edit forms (e.g. Todo), safely
+  restoring focus when editing ends without stealing focus during normal use.
 - Drop-in HTML/CSS/JS widgets with live hot-reload + localhost JSON HTTP API
   for scripts and AI agents.
 """
@@ -45,7 +49,7 @@ for _wk_ver in ("4.1", "4.0"):
 else:
     raise RuntimeError("WebKit2 (4.1 or 4.0) GI typelib is required")
 
-from gi.repository import Gdk, GdkX11, GLib, Gtk, WebKit2  # noqa: E402
+from gi.repository import Gdk, GdkX11, GLib, GObject, Gtk, WebKit2  # noqa: E402
 from Xlib import X, display as xdisplay, error as xerror  # noqa: E402
 
 
@@ -142,6 +146,14 @@ BRIDGE_JS_TEMPLATE = r"""
       const r = await fetch('/api/system', { cache: 'no-store' });
       if (!r.ok) return {};
       return await r.json();
+    },
+    setKeyboardFocus(active) {
+      try {
+        const handlers = window.webkit && window.webkit.messageHandlers;
+        if (handlers && handlers.dwmshellFocus) {
+          handlers.dwmshellFocus.postMessage(!!active);
+        }
+      } catch (_) {}
     },
   };
 
@@ -251,6 +263,23 @@ def _dir_signature(path: Path) -> tuple[tuple[str, int, int], ...]:
     return tuple(entries)
 
 
+class _DesktopPopupWindow(Gtk.Window):
+    """Override-redirect desktop popup lowered to the bottom before mapping."""
+
+    def __init__(self) -> None:
+        super().__init__(type=Gtk.WindowType.POPUP)
+
+    def do_map(self) -> None:
+        self.set_mapped(True)
+        child = self.get_child()
+        if child is not None and child.get_visible() and not child.get_mapped():
+            child.map()
+        gdk_win = self.get_window()
+        if gdk_win is not None:
+            gdk_win.lower()
+            gdk_win.show_unraised()
+
+
 class WidgetInstance:
     def __init__(
         self,
@@ -268,9 +297,9 @@ class WidgetInstance:
         self.rev = 1
         self.xid: int | None = None
         self.data: Any = meta.get("data")
+        self._keyboard_focused = False
 
-        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
-        self.win.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+        self.win = _DesktopPopupWindow()
         self.win.set_title(f"dwmshell:{wid}")
         self.win.set_decorated(False)
         self.win.set_skip_taskbar_hint(True)
@@ -278,6 +307,7 @@ class WidgetInstance:
         self.win.set_accept_focus(False)
         self.win.set_focus_on_map(False)
         self.win.set_app_paintable(True)
+        self.win.connect("focus-out-event", self._on_focus_out)
 
         screen = self.win.get_screen()
         visual = screen.get_rgba_visual()
@@ -290,7 +320,14 @@ class WidgetInstance:
             css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-        self.webview = WebKit2.WebView.new_with_related_view(self.shell.anchor_webview)
+        ucm = WebKit2.UserContentManager()
+        ucm.register_script_message_handler("dwmshellFocus")
+        ucm.connect("script-message-received::dwmshellFocus", self._on_focus_message)
+        self.webview = GObject.new(
+            WebKit2.WebView,
+            related_view=self.shell.anchor_webview,
+            user_content_manager=ucm,
+        )
         settings = self.webview.get_settings()
         settings.set_enable_developer_extras(False)
         settings.set_enable_javascript(True)
@@ -311,6 +348,22 @@ class WidgetInstance:
         gdk_win = self.win.get_window()
         if gdk_win is not None:
             self.xid = int(gdk_win.get_xid())
+
+    def _on_focus_message(self, _ucm: Any, js_result: Any) -> None:
+        active = False
+        try:
+            active = bool(js_result.get_js_value().to_boolean())
+        except Exception:
+            active = False
+        if active:
+            self.shell.acquire_widget_focus(self)
+        else:
+            self.shell.release_widget_focus(self, restore=True)
+
+    def _on_focus_out(self, *_args: Any) -> bool:
+        if self._keyboard_focused:
+            self.shell.release_widget_focus(self, restore=False)
+        return False
 
     def _eval_js(self, js: str) -> None:
         if hasattr(self.webview, "evaluate_javascript"):
@@ -361,6 +414,8 @@ class WidgetInstance:
         self._eval_js(js)
 
     def destroy(self) -> None:
+        if self._keyboard_focused:
+            self.shell.release_widget_focus(self, restore=True)
         self.win.destroy()
 
 
@@ -394,7 +449,10 @@ class DwmShell:
         self._aqi_cache: tuple[float, dict[str, Any]] | None = None
         self._lock = threading.RLock()
         self._sync_scheduled = False
+        self._reposition_scheduled = False
         self._stopping = False
+        self._focus_owner_wid: str | None = None
+        self._prev_focus_xid: int | None = None
 
         # Align GTK/WebKit Xft DPI with GDK logical resolution to avoid double-scaling
         # fonts when GDK_SCALE>1 is combined with high Xft.dpi (e.g. GDK_SCALE=2 + Xft.dpi=196).
@@ -404,6 +462,9 @@ class DwmShell:
             res = gdk_screen.get_resolution()
             if res and res > 0:
                 gtk_settings.set_property("gtk-xft-dpi", int(round(res * 1024)))
+        if gdk_screen is not None:
+            gdk_screen.connect("size-changed", self._on_screen_geometry_changed)
+            gdk_screen.connect("monitors-changed", self._on_screen_geometry_changed)
 
         # Single anchor WebView so all widget views share ONE WebKitWebProcess.
         WebKit2.WebContext.get_default().set_cache_model(
@@ -436,16 +497,141 @@ class DwmShell:
         scr = self.xdisp.screen()
         return 0, 0, int(scr.width_in_pixels), int(scr.height_in_pixels)
 
-    def _query_occupied(self) -> bool:
+    def _query_active_xid(self) -> int:
         try:
             prop = self.xroot.get_full_property(self.atom_active, X.AnyPropertyType)
-            if prop and len(prop.value) > 0 and int(prop.value[0]) != 0:
-                return True
+            if prop and len(prop.value) > 0:
+                return int(prop.value[0])
         except (xerror.ConnectionClosedError, OSError, EOFError):
             raise
         except Exception:
             pass
-        return False
+        return 0
+
+    def _query_occupied(self) -> bool:
+        return self._query_active_xid() != 0
+
+    def _is_focusable_onscreen(self, xid: int) -> bool:
+        if not xid or xid == int(self.xroot.id):
+            return False
+        try:
+            win = self.xdisp.create_resource_object("window", xid)
+            attrs = win.get_attributes()
+            if attrs.map_state != X.IsViewable or attrs.win_class == X.InputOnly:
+                return False
+            geom = win.get_geometry()
+            if geom.width <= 0 or geom.height <= 0:
+                return False
+            coords = win.translate_coords(self.xroot, 0, 0)
+            root_geom = self.xroot.get_geometry()
+            x1, y1 = int(coords.x), int(coords.y)
+            x2, y2 = x1 + int(geom.width), y1 + int(geom.height)
+            return x2 > 0 and y2 > 0 and x1 < int(root_geom.width) and y1 < int(root_geom.height)
+        except Exception:
+            return False
+
+    def acquire_widget_focus(self, inst: WidgetInstance) -> None:
+        if inst.xid is None:
+            return
+        with self._lock:
+            widget_xids = {w.xid for w in self.widgets.values() if w.xid is not None}
+            prev_owner = self.widgets.get(self._focus_owner_wid) if self._focus_owner_wid else None
+        if prev_owner is not None and prev_owner is not inst:
+            prev_owner._keyboard_focused = False
+        if self._focus_owner_wid is None:
+            prev_xid = 0
+            try:
+                active = self._query_active_xid()
+                if active and active not in widget_xids:
+                    prev_xid = active
+                else:
+                    focus_reply = self.xdisp.get_input_focus()
+                    focus_win = focus_reply.focus
+                    if hasattr(focus_win, "id"):
+                        fid = int(focus_win.id)
+                        if fid not in (0, int(self.xroot.id)) and fid not in widget_xids:
+                            prev_xid = fid
+            except Exception:
+                prev_xid = 0
+            self._prev_focus_xid = prev_xid or None
+
+        self._focus_owner_wid = inst.wid
+        inst._keyboard_focused = True
+        try:
+            target = self.xdisp.create_resource_object("window", inst.xid)
+            self.xdisp.set_input_focus(target, X.RevertToPointerRoot, X.CurrentTime)
+            self.xdisp.flush()
+            self.log(f"acquired keyboard focus for {inst.wid} (prev={hex(self._prev_focus_xid) if self._prev_focus_xid else None})")
+        except Exception as exc:
+            self.log(f"acquire keyboard focus failed for {inst.wid}: {exc}")
+            inst._keyboard_focused = False
+            self._focus_owner_wid = None
+            self._prev_focus_xid = None
+
+    def release_widget_focus(self, inst: WidgetInstance, restore: bool = True) -> None:
+        inst._keyboard_focused = False
+        if self._focus_owner_wid != inst.wid:
+            return
+        prev_xid = self._prev_focus_xid
+        self._focus_owner_wid = None
+        self._prev_focus_xid = None
+        if not restore or inst.xid is None:
+            return
+        try:
+            focus_reply = self.xdisp.get_input_focus()
+            focus_win = focus_reply.focus
+            cur_id = int(focus_win.id) if hasattr(focus_win, "id") else 0
+            if cur_id != inst.xid:
+                return
+        except Exception:
+            return
+
+        target_xid = 0
+        try:
+            active = self._query_active_xid()
+        except Exception:
+            active = 0
+        for candidate in (active, prev_xid or 0):
+            if candidate and candidate != inst.xid and self._is_focusable_onscreen(candidate):
+                target_xid = candidate
+                break
+
+        try:
+            if target_xid:
+                target = self.xdisp.create_resource_object("window", target_xid)
+                self.xdisp.set_input_focus(target, X.RevertToPointerRoot, X.CurrentTime)
+            else:
+                self.xdisp.set_input_focus(X.PointerRoot, X.RevertToPointerRoot, X.CurrentTime)
+            self.xdisp.flush()
+            self.log(f"restored keyboard focus from {inst.wid} -> {hex(target_xid) if target_xid else 'PointerRoot'}")
+        except Exception:
+            try:
+                self.xdisp.set_input_focus(X.PointerRoot, X.RevertToPointerRoot, X.CurrentTime)
+                self.xdisp.flush()
+            except Exception:
+                pass
+
+    def _on_screen_geometry_changed(self, *_args: Any) -> None:
+        self.schedule_reposition()
+
+    def schedule_reposition(self) -> None:
+        with self._lock:
+            if self._stopping or self._reposition_scheduled:
+                return
+            self._reposition_scheduled = True
+        GLib.idle_add(self._on_scheduled_reposition)
+
+    def _on_scheduled_reposition(self) -> bool:
+        with self._lock:
+            self._reposition_scheduled = False
+            if self._stopping:
+                return GLib.SOURCE_REMOVE
+            instances = tuple(self.widgets.values())
+        for inst in instances:
+            with self._lock:
+                meta = dict(inst.meta)
+            inst.apply_geometry(meta)
+        return GLib.SOURCE_REMOVE
 
     def _on_x_event(self, _source: int, cond: GLib.IOCondition) -> bool:
         if cond & (GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL):
@@ -463,13 +649,19 @@ class DwmShell:
             print(f"dwmshell: X11 event connection failed; removing watch: {exc}", file=sys.stderr)
             return GLib.SOURCE_REMOVE
 
-        if active_changed and new_occ != self.occupied:
-            with self._lock:
-                self.occupied = new_occ
-                instances = tuple(self.widgets.values())
-            self.log(f"occupied={self.occupied}")
-            for inst in instances:
-                inst.set_occupied(self.occupied)
+        if active_changed:
+            if getattr(self, "_focus_owner_wid", None) is not None:
+                with self._lock:
+                    owner = self.widgets.get(self._focus_owner_wid)
+                if owner is not None:
+                    self.release_widget_focus(owner, restore=False)
+            if new_occ != self.occupied:
+                with self._lock:
+                    self.occupied = new_occ
+                    instances = tuple(self.widgets.values())
+                self.log(f"occupied={self.occupied}")
+                for inst in instances:
+                    inst.set_occupied(self.occupied)
 
         return GLib.SOURCE_CONTINUE
 

@@ -31,7 +31,10 @@ class RuntimeTests(unittest.TestCase):
         self.shell.widget_dirs = {}
         self.shell._lock = threading.RLock()
         self.shell._sync_scheduled = False
+        self.shell._reposition_scheduled = False
         self.shell._stopping = False
+        self.shell._focus_owner_wid = None
+        self.shell._prev_focus_xid = None
         self.shell.occupied = False
         self.shell.verbose = False
         self.shell.port = 0
@@ -447,6 +450,88 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(shell_module.load_env_value('TODO_TOKEN', (private,)), 'file-token')
             with patch.dict(shell_module.os.environ, {'TODO_TOKEN': 'env-token'}):
                 self.assertEqual(shell_module.load_env_value('TODO_TOKEN', (private,)), 'env-token')
+
+    def test_screen_geometry_reposition_coalesces_and_runs_outside_lock(self):
+        applied = []
+
+        def apply_geo(meta):
+            self.assertFalse(self.shell._lock._is_owned())
+            applied.append(meta)
+
+        self.shell.widgets['todo'] = types.SimpleNamespace(
+            meta={'x': -24, 'y': 48, 'width': 290, 'height': 240},
+            apply_geometry=apply_geo,
+        )
+        self.shell._on_screen_geometry_changed()
+        self.shell._on_screen_geometry_changed()
+        self.assertEqual(len(self.sources), 1)
+        self.drain()
+        self.assertEqual(len(applied), 1)
+        self.assertFalse(self.shell._reposition_scheduled)
+        self.shell._stopping = True
+        self.shell._on_screen_geometry_changed()
+        self.drain()
+        self.assertEqual(len(applied), 1)
+
+    def test_keyboard_focus_acquire_restore_and_guards(self):
+        self.shell.atom_active = 10
+        self.shell.xroot = Mock(id=1)
+        self.shell.xroot.get_full_property.return_value = types.SimpleNamespace(value=[200])
+        self.shell.xdisp = Mock()
+        self.shell.xdisp.create_resource_object.side_effect = lambda _t, xid: types.SimpleNamespace(id=xid)
+        inst = types.SimpleNamespace(wid='todo', xid=300, _keyboard_focused=False)
+        self.shell.widgets['todo'] = inst
+
+        # Acquire moves focus to widget and remembers previous active window.
+        self.shell.acquire_widget_focus(inst)
+        self.assertEqual(self.shell._focus_owner_wid, 'todo')
+        self.assertEqual(self.shell._prev_focus_xid, 200)
+        self.assertTrue(inst._keyboard_focused)
+        self.assertEqual(self.shell.xdisp.set_input_focus.call_args.args[0].id, 300)
+
+        # Release while widget still holds focus restores previous onscreen window.
+        self.shell.xdisp.set_input_focus.reset_mock()
+        self.shell.xdisp.get_input_focus.return_value = types.SimpleNamespace(
+            focus=types.SimpleNamespace(id=300))
+        with patch.object(self.shell, '_is_focusable_onscreen', side_effect=lambda xid: xid == 200):
+            self.shell.release_widget_focus(inst, restore=True)
+        self.assertIsNone(self.shell._focus_owner_wid)
+        self.assertFalse(inst._keyboard_focused)
+        self.assertEqual(self.shell.xdisp.set_input_focus.call_args.args[0].id, 200)
+
+        # Release when focus already moved elsewhere must not steal focus back.
+        self.shell.acquire_widget_focus(inst)
+        self.shell.xdisp.set_input_focus.reset_mock()
+        self.shell.xdisp.get_input_focus.return_value = types.SimpleNamespace(
+            focus=types.SimpleNamespace(id=999))
+        self.shell.release_widget_focus(inst, restore=True)
+        self.shell.xdisp.set_input_focus.assert_not_called()
+
+        # Release when previous window is gone/offscreen falls back to PointerRoot.
+        self.shell.acquire_widget_focus(inst)
+        self.shell.xdisp.set_input_focus.reset_mock()
+        self.shell.xdisp.get_input_focus.return_value = types.SimpleNamespace(
+            focus=types.SimpleNamespace(id=300))
+        with patch.object(self.shell, '_is_focusable_onscreen', return_value=False):
+            self.shell.release_widget_focus(inst, restore=True)
+        self.assertEqual(self.shell.xdisp.set_input_focus.call_args.args[0], shell_module.X.PointerRoot)
+
+    def test_active_window_change_releases_widget_focus_without_stealing(self):
+        self.shell.atom_active = 123
+        self.shell.xdisp = Mock()
+        self.shell.xdisp.pending_events.side_effect = [1, 0]
+        self.shell.xdisp.next_event.return_value = types.SimpleNamespace(
+            type=shell_module.X.PropertyNotify, atom=123)
+        self.shell.xroot = Mock(id=1)
+        self.shell.xroot.get_full_property.return_value = types.SimpleNamespace(value=[456])
+        inst = types.SimpleNamespace(wid='todo', xid=300, _keyboard_focused=True, set_occupied=Mock())
+        self.shell.widgets['todo'] = inst
+        self.shell._focus_owner_wid = 'todo'
+        self.shell._prev_focus_xid = 200
+        self.assertEqual(self.shell._on_x_event(0, shell_module.GLib.IO_IN), shell_module.GLib.SOURCE_CONTINUE)
+        self.assertIsNone(self.shell._focus_owner_wid)
+        self.assertFalse(inst._keyboard_focused)
+        self.shell.xdisp.set_input_focus.assert_not_called()
 
 
 if __name__ == '__main__':
