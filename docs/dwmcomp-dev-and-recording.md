@@ -21,9 +21,11 @@
 
 ## 2. `tools/dwmcomp.c` 核心实现速览
 
-核心代码集中在 `tools/dwmcomp.c`（基于 `XComposite`、`XDamage`、`XFixes`、`XRender`、`XShape`）：
+核心代码集中在 `tools/dwmcomp.c`（基于 `XComposite`、`XDamage`、`XFixes`、`XRender`、`Xrandr`、`XShape`）：
 
-- **双缓冲与局部损伤直通合成**：通过 `XCompositeRedirectSubwindows(..., CompositeRedirectManual)` 接管子窗口。结构切换（开窗/关窗/缩放/堆叠变化）与多窗口/透明叠层走离屏 `back_pic` 双缓冲；稳态单窗纯损伤更新且窗口被 `_NET_WM_OPAQUE_REGION` 或 24-bit Visual 标为全不透明、无异形裁剪且上方无遮挡时，跳过 `XGrabServer`/`back_pic` 拷贝，直接按 `XDamage` 脏区裁剪用 `PictOpSrc` 单次直拷至 Composite Overlay Window，大幅降低高刷视频/弹幕场景下的 Xorg 与 GPU 带宽占用。同时按窗口缓存 `WindowRegionBounding` 并裁剪局部脏区，减少每帧 X11 往返。
+- **双缓冲与多窗局部损伤直通合成**：通过 `XCompositeRedirectSubwindows(..., CompositeRedirectManual)` 接管子窗口。结构切换（开窗/关窗/缩放/堆叠变化）与透明叠层走离屏 `back_pic` 双缓冲（并按自顶向下通用遮挡剔除裁剪每层可见区与壁纸）；稳态纯损伤更新且各受损窗口均全不透明（24-bit Visual 或 `_NET_WM_OPAQUE_REGION` 覆盖整窗）、无异形裁剪且上方无透明窗覆盖时，跳过 `XGrabServer`/`XSync`/`back_pic`，扣减上方不透明遮挡窗后直接按 `XDamage` 脏区用 `PictOpSrc` 单次直拷至 Composite Overlay Window。
+- **屏幕外 `XDamage` 自动停用与恢复**：非可见/屏幕外（如 `dwm` `hideclients()` 移出屏幕的后台 workspace）窗口自动注销 `XDamage` 并忽略其离屏事件，确保后台窗口 30Hz 刷新时合成器零唤醒、零合成，同时不影响后台进程运行与 CDP 自动化；移回屏幕内时自动恢复 `XDamage` 并标脏合成最新画面。
+- **刷新率感知合帧与统计埋点**：启动时通过 XRandR 检测显示器最高刷新率（如 143.94Hz），仅对稳态纯损伤更新按约 85% 帧周期做微秒级合帧（避免多窗口交错刷新超频合成，且不硬限 60Hz、不延迟结构切换与解冻，可用 `--no-pace` 关闭）。支持 `SIGUSR1` 与 `--stats` 输出结构化 `DWMCOMP_STATS` 内部统计。
 - **合成器发现协议**：同时持有标准的 `_NET_WM_CM_Sn` 和供 `dwm` 使用的 `_DWM_COMP_Sn` selection（`n` 为 X screen 编号），并发送标准 `MANAGER` 通知。Chrome 等客户端据此启用 ARGB 透明窗口；仅有自定义标记时，客户端可能回退为不透明的拖拽预览。启动时拒绝已有合成器，丢失 selection 时退出，销毁持有窗口时自动释放自己的 selection。
 - **壁纸与异形窗口支持**：
   - 读取 root 的 `_XROOTPMAP_ID` / `ESETROOT_PMAP_ID`（设置 `RepeatNormal`）绘制桌面壁纸；
@@ -43,7 +45,7 @@
 
 ```sh
 sudo apt-get install -y \
-  libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxext-dev libx11-dev
+  libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev libxrandr-dev libxext-dev libx11-dev
 ```
 
 ### 3.2 编译
@@ -54,13 +56,26 @@ make dwmcomp
 
 产物位于 `tools/dwmcomp`（已加入 `.gitignore`，不会提交到 Git）。`Makefile` 会在链接前先 `rm -f tools/dwmcomp`，因此即使宿主机当前正在运行旧版 `dwmcomp`，重新编译也不会报 `Text file busy`。
 
-合成器发现协议的回归检查（需要 `Xvfb` 和 `python3-xlib`）：
+合成器发现协议、屏幕外零唤醒及 Chrome 性能/兼容性自动化测试：
 
 ```sh
+# 1. 合成器发现协议（独立 Xvfb，不碰宿主机桌面）
 python3 tests/dwmcomp-selection.py
+
+# 2. 静态桌面 & 后台屏幕外 30Hz 刷新零损伤/零合成回归（独立 Xvfb）
+python3 tests/dwmcomp-offscreen.py --strict-zero-offscreen-damage
+
+# 3. Chrome 隔离实例兼容性（拖拽/右键菜单/弹窗/热重启 dwmcomp）与后台 CDP 自动化回归
+python3 tests/dwmcomp-chrome-cdp.py
+
+# 4. 隔离 1080p60 + 弹幕多场景对照性能基准（自动暂歇并恢复宿主机 dwmcomp）
+python3 tests/dwmcomp-perf-bench.py \
+  --modes no-comp,dwmcomp-old,dwmcomp,picom-glx \
+  --scenarios windowed,fullscreen,multi-window,static \
+  --danmaku 0,250 --warmup 1.0 --duration 4.0 --repeats 2
 ```
 
-测试在独立的 Xvfb 显示器中验证两个 selection、`MANAGER` 通知、重复启动保护和退出清理，不连接当前桌面，也不操作鼠标或 Chrome。
+说明：性能与 Chrome 回归脚本使用临时隔离 `--user-data-dir`、独立 CDP 端口（默认 `9329`）与 `ffmpeg` 本地生成的 1080p60 视频，不依赖个人 Chrome profile、登录态或外网；需安装 `Xvfb`、`ffmpeg`、`xrandr`、`python3-xlib`、`python3-websockets`（以及可选的 `picom` 对照）。
 
 ### 3.3 宿主机热启动与日志调试
 

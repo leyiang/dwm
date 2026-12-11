@@ -3,7 +3,7 @@
  *
  * Build:
  *   cc -O2 -Wall -Wextra -o tools/dwmcomp tools/dwmcomp.c \
- *      -lXcomposite -lXdamage -lXfixes -lXrender -lXext -lX11
+ *      -lXcomposite -lXdamage -lXfixes -lXrender -lXrandr -lXext -lX11
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -23,6 +23,7 @@
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
+#include <X11/extensions/Xrandr.h>
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/shape.h>
 
@@ -65,10 +66,12 @@ struct CompWin {
 	int shaped;
 	int is_desktop;
 	int damaged;
+	int draw_in_pass;
 	Pixmap pixmap;
 	Picture picture;
 	Damage damage;
 	XserverRegion bounding_reg;
+	XserverRegion vis_reg;
 	int bounding_valid;
 	int waiting_paint;
 	int damage_count;
@@ -109,18 +112,100 @@ static int dirty_reg_nonempty = 0;
 static int structural_dirty = 1;
 static XserverRegion dirty_reg = None;
 static XserverRegion paint_reg = None;
+static XserverRegion remain_reg = None;
 static XserverRegion scratch_reg = None;
 static XserverRegion screen_reg = None;
 static long long coalesce_until_ms = 0;
+static long long min_damage_interval_us = 0;
+static long long last_damage_paint_us = 0;
+static double detected_refresh_hz = 0.0;
+static int disable_pacing = 0;
 static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t stats_dump_requested = 0;
 static int verbose = 0;
+static int print_stats_on_exit = 0;
+
+typedef struct {
+	unsigned long long damage_events;
+	unsigned long long offscreen_damage;
+	unsigned long long paint_calls;
+	unsigned long long paint_actual;
+	unsigned long long paint_fast;
+	unsigned long long paint_general;
+	unsigned long long paint_skipped;
+	unsigned long long grab_count;
+	unsigned long long grab_aborts;
+	unsigned long long composite_ops;
+	unsigned long long unredirect_entries;
+} CompStats;
+
+static CompStats stats = {0};
+
+static long long
+now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+}
 
 static long long
 now_ms(void)
 {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+	return now_us() / 1000LL;
+}
+
+static void
+detect_refresh_pacing(void)
+{
+	detected_refresh_hz = 0.0;
+	min_damage_interval_us = 0;
+	if (disable_pacing)
+		return;
+
+	int rr_ev, rr_err;
+	if (!XRRQueryExtension(dpy, &rr_ev, &rr_err))
+		return;
+
+	XRRScreenResources *res = XRRGetScreenResourcesCurrent(dpy, root);
+	if (!res)
+		return;
+
+	double best_hz = 0.0;
+	for (int i = 0; i < res->ncrtc; i++) {
+		XRRCrtcInfo *crtc = XRRGetCrtcInfo(dpy, res, res->crtcs[i]);
+		if (!crtc)
+			continue;
+		if (crtc->mode != None && crtc->width > 0 && crtc->height > 0) {
+			for (int j = 0; j < res->nmode; j++) {
+				if (res->modes[j].id == crtc->mode) {
+					XRRModeInfo *m = &res->modes[j];
+					if (m->hTotal > 0 && m->vTotal > 0 && m->dotClock > 0) {
+						double hz = (double)m->dotClock /
+						            ((double)m->hTotal * (double)m->vTotal);
+						if (hz > best_hz)
+							best_hz = hz;
+					}
+					break;
+				}
+			}
+		}
+		XRRFreeCrtcInfo(crtc);
+	}
+	XRRFreeScreenResources(res);
+
+	if (best_hz >= 24.0 && best_hz <= 1000.0) {
+		detected_refresh_hz = best_hz;
+		/* Pace steady-state multi-window bursts to ~85% of one monitor frame so
+		 * single-client VSync-locked streams are never delayed while >refresh_hz
+		 * interleaved bursts coalesce into one composite. */
+		min_damage_interval_us = (long long)((1000000.0 / best_hz) * 0.85);
+		if (verbose) {
+			fprintf(stderr, "dwmcomp: detected refresh=%.2fHz pace=%lldus\n",
+			        detected_refresh_hz, min_damage_interval_us);
+			fflush(stderr);
+		}
+	}
 }
 
 static void
@@ -128,6 +213,33 @@ on_signal(int sig)
 {
 	(void)sig;
 	running = 0;
+}
+
+static void
+on_usr1(int sig)
+{
+	(void)sig;
+	stats_dump_requested = 1;
+}
+
+static void
+dump_stats(void)
+{
+	fprintf(stderr,
+	        "DWMCOMP_STATS {\"ts_ms\":%lld,\"refresh_hz\":%.2f,\"pace_us\":%lld,"
+	        "\"damage_events\":%llu,"
+	        "\"offscreen_damage\":%llu,\"paint_calls\":%llu,"
+	        "\"paint_actual\":%llu,\"paint_fast\":%llu,"
+	        "\"paint_general\":%llu,\"paint_skipped\":%llu,"
+	        "\"grab_count\":%llu,\"grab_aborts\":%llu,"
+	        "\"composite_ops\":%llu,\"unredirect_entries\":%llu}\n",
+	        now_ms(), detected_refresh_hz, min_damage_interval_us,
+	        stats.damage_events, stats.offscreen_damage,
+	        stats.paint_calls, stats.paint_actual, stats.paint_fast,
+	        stats.paint_general, stats.paint_skipped,
+	        stats.grab_count, stats.grab_aborts,
+	        stats.composite_ops, stats.unredirect_entries);
+	fflush(stderr);
 }
 
 static int
@@ -396,6 +508,21 @@ release_win_damage(CompWin *w)
 		XDamageDestroy(dpy, w->damage);
 		w->damage = None;
 	}
+	w->damaged = 0;
+}
+
+static void
+sync_win_damage(CompWin *w)
+{
+	if (!w || w->a.class == InputOnly)
+		return;
+	int want = (w->mapped && win_on_screen(w));
+	if (want && w->damage == None) {
+		w->damage = XDamageCreate(dpy, w->id, XDamageReportNonEmpty);
+		XDamageSubtract(dpy, w->damage, None, None);
+	} else if (!want && w->damage != None) {
+		release_win_damage(w);
+	}
 }
 
 static int
@@ -574,13 +701,10 @@ add_win(Window id, int initial_scan)
 		update_win_shaped(w);
 		XSelectInput(dpy, id, PropertyChangeMask);
 		XShapeSelectInput(dpy, id, ShapeNotifyMask);
-		if (w->mapped) {
-			w->damage = XDamageCreate(dpy, id, XDamageReportNonEmpty);
-			XDamageSubtract(dpy, w->damage, None, None);
-		}
+		sync_win_damage(w);
 	}
 	append_win_top(w);
-	if (!initial_scan && w->mapped)
+	if (!initial_scan && w->mapped && w->a.class != InputOnly && win_on_screen(w))
 		mark_win_dirty(w, 1);
 	return w;
 }
@@ -862,13 +986,15 @@ destroy_win(Window id)
 	if (focus_pulse.active && focus_pulse.win == id)
 		cancel_focus_pulse("win-destroy");
 	maybe_coalesce_on_hide(w, "destroy");
-	if (w->mapped && w->a.class != InputOnly)
+	if (w->mapped && w->a.class != InputOnly && win_on_screen(w))
 		mark_win_dirty(w, 1);
-	else
-		structural_dirty = 1;
 	release_win_pixmap(w);
 	release_win_damage(w);
 	release_win_bounding(w);
+	if (w->vis_reg != None) {
+		XFixesDestroyRegion(dpy, w->vis_reg);
+		w->vis_reg = None;
+	}
 	unlink_win(w);
 	free(w);
 }
@@ -897,9 +1023,11 @@ handle_map(Window id)
 		w->argb = (fmt && fmt->type == PictTypeDirect && fmt->direct.alphaMask != 0);
 		update_win_opaque(w);
 		update_win_shaped(w);
-		w->damage = XDamageCreate(dpy, id, XDamageReportNonEmpty);
-		/* Synchronize and discard the initial server-side allocation damage. */
-		drain_win_damage(w);
+		sync_win_damage(w);
+		if (w->damage != None) {
+			/* Synchronize and discard the initial server-side allocation damage. */
+			drain_win_damage(w);
+		}
 	}
 
 	if (is_normal_onscreen_win(w)) {
@@ -914,7 +1042,8 @@ handle_map(Window id)
 			fflush(stderr);
 		}
 	}
-	mark_win_dirty(w, 1);
+	if (w->a.class != InputOnly && win_on_screen(w))
+		mark_win_dirty(w, 1);
 }
 
 static void
@@ -926,10 +1055,8 @@ handle_unmap(Window id)
 	if (focus_pulse.active && focus_pulse.win == id)
 		cancel_focus_pulse("win-unmap");
 	maybe_coalesce_on_hide(w, "unmap");
-	if (w->mapped && w->a.class != InputOnly)
+	if (w->mapped && w->a.class != InputOnly && win_on_screen(w))
 		mark_win_dirty(w, 1);
-	else
-		structural_dirty = 1;
 	w->mapped = 0;
 	w->damaged = 0;
 	w->waiting_paint = 0;
@@ -946,7 +1073,8 @@ handle_configure(XConfigureEvent *ev)
 	if (!w)
 		return;
 
-	int was_onscreen = is_normal_onscreen_win(w);
+	int was_normal_onscreen = is_normal_onscreen_win(w);
+	int was_visible = (w->mapped && w->a.class != InputOnly && win_on_screen(w));
 	int old_x = w->a.x;
 	int old_y = w->a.y;
 	int old_bw = w->a.border_width;
@@ -969,6 +1097,9 @@ handle_configure(XConfigureEvent *ev)
 	if (pos_changed || size_changed)
 		release_win_bounding(w);
 
+	sync_win_damage(w);
+
+	int now_visible = (w->mapped && w->a.class != InputOnly && win_on_screen(w));
 	if (size_changed) {
 		release_win_pixmap(w);
 		update_win_opaque(w);
@@ -991,7 +1122,7 @@ handle_configure(XConfigureEvent *ev)
 				fflush(stderr);
 			}
 		}
-	} else if (was_onscreen && !win_on_screen(w)) {
+	} else if (was_normal_onscreen && !win_on_screen(w)) {
 		/* Window moved offscreen (e.g. hidden/tagged away); coalesce if siblings remain. */
 		if (count_other_normal_onscreen_wins(w) > 0) {
 			long long target = now_ms() + SHRINK_COALESCE_MS;
@@ -1006,20 +1137,25 @@ handle_configure(XConfigureEvent *ev)
 	}
 	if (focus_pulse.active && focus_pulse.win == w->id && !win_on_screen(w))
 		cancel_focus_pulse("win-offscreen");
-	if (w->mapped && w->a.class != InputOnly) {
+	if (was_visible)
 		mark_rect_dirty(old_x, old_y, old_fw, old_fh, 1);
+	if (now_visible)
 		mark_win_dirty(w, 1);
-	} else {
-		structural_dirty = 1;
-	}
 }
 
 static void
 handle_damage(XDamageNotifyEvent *ev)
 {
+	stats.damage_events++;
 	CompWin *w = find_win(ev->drawable);
 	if (!w)
 		return;
+	if (!w->mapped || w->a.class == InputOnly || !win_on_screen(w)) {
+		stats.offscreen_damage++;
+		if (w->damage != None)
+			XDamageSubtract(dpy, w->damage, None, None);
+		return;
+	}
 
 	if (w->waiting_paint) {
 		if (w->damage != None)
@@ -1106,15 +1242,15 @@ win_rects_intersect(const CompWin *a, const CompWin *b)
 }
 
 static int
-win_is_unobstructed(const CompWin *w)
+win_has_translucent_above(const CompWin *w)
 {
 	for (CompWin *u = w->next; u; u = u->next) {
 		if (!u->mapped || u->a.class == InputOnly || !win_on_screen(u))
 			continue;
-		if (win_rects_intersect(w, u))
-			return 0;
+		if (win_rects_intersect(w, u) && !win_is_opaque(u))
+			return 1;
 	}
-	return 1;
+	return 0;
 }
 
 static int
@@ -1123,7 +1259,7 @@ try_fast_damage_paint(void)
 	if (structural_dirty || dirty_full || dirty_reg_nonempty || focus_pulse.active)
 		return 0;
 
-	CompWin *target = NULL;
+	int damaged_count = 0;
 	for (CompWin *w = win_head; w; w = w->next) {
 		if (!w->damaged)
 			continue;
@@ -1133,41 +1269,59 @@ try_fast_damage_paint(void)
 				XDamageSubtract(dpy, w->damage, None, None);
 			continue;
 		}
-		if (target)
+		if (!win_is_opaque(w) || w->shaped || w->damage == None)
 			return 0;
-		target = w;
+		if (win_has_translucent_above(w))
+			return 0;
+		if (!ensure_win_picture(w))
+			return 0;
+		damaged_count++;
 	}
 
-	if (!target) {
+	if (damaged_count == 0) {
 		dirty = 0;
+		stats.paint_skipped++;
 		return 1;
 	}
-	if (!win_is_opaque(target) || target->shaped || target->damage == None)
-		return 0;
-	if (!win_is_unobstructed(target))
-		return 0;
-	if (!ensure_win_picture(target))
-		return 0;
 
-	XDamageSubtract(dpy, target->damage, None, scratch_reg);
-	target->damaged = 0;
-	int bw = target->a.border_width;
-	XFixesTranslateRegion(dpy, scratch_reg, target->a.x + bw, target->a.y + bw);
-	XFixesIntersectRegion(dpy, scratch_reg, scratch_reg, screen_reg);
+	for (CompWin *w = win_head; w; w = w->next) {
+		if (!w->damaged)
+			continue;
+		XDamageSubtract(dpy, w->damage, None, scratch_reg);
+		w->damaged = 0;
+		int bw = w->a.border_width;
+		XFixesTranslateRegion(dpy, scratch_reg, w->a.x + bw, w->a.y + bw);
+		XFixesIntersectRegion(dpy, scratch_reg, scratch_reg, screen_reg);
 
-	XFixesSetPictureClipRegion(dpy, overlay_pic, 0, 0, scratch_reg);
-	XRenderComposite(dpy, PictOpSrc, target->picture, None, overlay_pic,
-	                 0, 0, 0, 0, target->a.x, target->a.y,
-	                 target->a.width + 2 * bw, target->a.height + 2 * bw);
+		/* Clip out any opaque windows stacked above w so only visible pixels blit. */
+		for (CompWin *u = w->next; u; u = u->next) {
+			if (!u->mapped || u->a.class == InputOnly || !win_on_screen(u))
+				continue;
+			if (!win_rects_intersect(w, u))
+				continue;
+			XserverRegion ureg = ensure_win_bounding(u);
+			if (ureg != None)
+				XFixesSubtractRegion(dpy, scratch_reg, scratch_reg, ureg);
+		}
+
+		XFixesSetPictureClipRegion(dpy, overlay_pic, 0, 0, scratch_reg);
+		XRenderComposite(dpy, PictOpSrc, w->picture, None, overlay_pic,
+		                 0, 0, 0, 0, w->a.x, w->a.y,
+		                 w->a.width + 2 * bw, w->a.height + 2 * bw);
+		stats.composite_ops++;
+	}
 	XFixesSetPictureClipRegion(dpy, overlay_pic, 0, 0, None);
 	XFlush(dpy);
 	dirty = 0;
+	stats.paint_actual++;
+	stats.paint_fast++;
 	return 1;
 }
 
 static void
 paint_all(void)
 {
+	stats.paint_calls++;
 	if (try_fast_damage_paint())
 		return;
 
@@ -1180,10 +1334,12 @@ paint_all(void)
 		 * events first (so freeze engages before we render an intermediate frame).
 		 */
 		XGrabServer(dpy);
+		stats.grab_count++;
 		XSync(dpy, False);
 		if (XPending(dpy)) {
 			XUngrabServer(dpy);
 			XFlush(dpy);
+			stats.grab_aborts++;
 			return;
 		}
 		grabbed = 1;
@@ -1215,6 +1371,7 @@ paint_all(void)
 			XUngrabServer(dpy);
 		dirty = 0;
 		structural_dirty = 0;
+		stats.paint_skipped++;
 		return;
 	}
 
@@ -1238,41 +1395,42 @@ paint_all(void)
 		}
 	}
 
-	/* Find topmost full-screen opaque unshaped window to skip occluded layers below it. */
-	CompWin *start_win = win_head;
-	int occluded_root = 0;
+	/* General top-to-bottom occlusion culling: compute exact visible clip per window
+	 * and remaining exposed background region in server-side XFixes regions. */
+	XFixesCopyRegion(dpy, remain_reg, paint_reg);
 	for (CompWin *w = win_tail; w; w = w->prev) {
-		if (!w->mapped || w->a.class == InputOnly || !win_on_screen(w))
-			continue;
-		if (win_is_opaque(w) && !w->shaped) {
-			int bw = w->a.border_width;
-			if (w->a.x <= 0 && w->a.y <= 0 &&
-			    w->a.x + w->a.width + 2 * bw >= sw &&
-			    w->a.y + w->a.height + 2 * bw >= sh) {
-				start_win = w;
-				occluded_root = 1;
-				break;
-			}
-		}
-	}
-
-	if (!occluded_root) {
-		XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, paint_reg);
-		if (root_tile != None) {
-			XRenderComposite(dpy, PictOpSrc, root_tile, None, back_pic,
-			                 0, 0, 0, 0, 0, 0, sw, sh);
-		} else {
-			XRenderColor bg = { 0x1e00, 0x1e00, 0x1e00, 0xffff };
-			XRenderFillRectangle(dpy, PictOpSrc, back_pic, &bg, 0, 0, sw, sh);
-		}
-		XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, None);
-	}
-
-	for (CompWin *w = start_win; w; w = w->next) {
+		w->draw_in_pass = 0;
 		if (!w->mapped || w->a.class == InputOnly || !win_on_screen(w))
 			continue;
 		if (!ensure_win_picture(w))
 			continue;
+		XserverRegion breg = ensure_win_bounding(w);
+		if (w->vis_reg == None)
+			w->vis_reg = XFixesCreateRegion(dpy, NULL, 0);
+		if (breg != None) {
+			XFixesIntersectRegion(dpy, w->vis_reg, remain_reg, breg);
+			if (win_is_opaque(w))
+				XFixesSubtractRegion(dpy, remain_reg, remain_reg, breg);
+		} else {
+			XFixesCopyRegion(dpy, w->vis_reg, remain_reg);
+		}
+		w->draw_in_pass = 1;
+	}
+
+	XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, remain_reg);
+	if (root_tile != None) {
+		XRenderComposite(dpy, PictOpSrc, root_tile, None, back_pic,
+		                 0, 0, 0, 0, 0, 0, sw, sh);
+	} else {
+		XRenderColor bg = { 0x1e00, 0x1e00, 0x1e00, 0xffff };
+		XRenderFillRectangle(dpy, PictOpSrc, back_pic, &bg, 0, 0, sw, sh);
+	}
+	XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, None);
+
+	for (CompWin *w = win_head; w; w = w->next) {
+		if (!w->draw_in_pass)
+			continue;
+		w->draw_in_pass = 0;
 
 		int bw = w->a.border_width;
 		int x = w->a.x;
@@ -1280,17 +1438,11 @@ paint_all(void)
 		int full_w = w->a.width + 2 * bw;
 		int full_h = w->a.height + 2 * bw;
 
-		XserverRegion breg = ensure_win_bounding(w);
-		if (breg != None) {
-			XFixesIntersectRegion(dpy, scratch_reg, paint_reg, breg);
-			XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, scratch_reg);
-		} else {
-			XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, paint_reg);
-		}
-
+		XFixesSetPictureClipRegion(dpy, back_pic, 0, 0, w->vis_reg);
 		int op = win_is_opaque(w) ? PictOpSrc : PictOpOver;
 		XRenderComposite(dpy, op, w->picture, None, back_pic,
 		                 0, 0, 0, 0, x, y, full_w, full_h);
+		stats.composite_ops++;
 
 		if (focus_pulse.active && !focus_pulse.pending_start && w->id == focus_pulse.win) {
 			draw_focus_pulse_for_win(w, paint_now);
@@ -1308,6 +1460,9 @@ paint_all(void)
 	XRenderComposite(dpy, PictOpSrc, back_pic, None, overlay_pic,
 	                 0, 0, 0, 0, 0, 0, sw, sh);
 	XFixesSetPictureClipRegion(dpy, overlay_pic, 0, 0, None);
+	stats.composite_ops++;
+	stats.paint_actual++;
+	stats.paint_general++;
 
 	if (grabbed)
 		XUngrabServer(dpy);
@@ -1333,7 +1488,8 @@ process_event(XEvent *ev)
 		if (w) {
 			release_win_bounding(w);
 			update_win_shaped(w);
-			mark_win_dirty(w, 1);
+			if (w->mapped && w->a.class != InputOnly && win_on_screen(w))
+				mark_win_dirty(w, 1);
 		} else {
 			mark_full_dirty(1);
 		}
@@ -1377,7 +1533,8 @@ process_event(XEvent *ev)
 				} else {
 					insert_win_above(w, None);
 				}
-				mark_win_dirty(w, 1);
+				if (w->mapped && w->a.class != InputOnly && win_on_screen(w))
+					mark_win_dirty(w, 1);
 			}
 		}
 		break;
@@ -1417,10 +1574,19 @@ main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-v") == 0)
 			verbose = 1;
+		else if (strcmp(argv[i], "--stats") == 0)
+			print_stats_on_exit = 1;
+		else if (strcmp(argv[i], "--no-pace") == 0)
+			disable_pacing = 1;
 	}
 
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sa.sa_handler = on_usr1;
+	sigaction(SIGUSR1, &sa, NULL);
 
 	dpy = XOpenDisplay(NULL);
 	if (!dpy) {
@@ -1469,11 +1635,13 @@ main(int argc, char **argv)
 
 	dirty_reg = XFixesCreateRegion(dpy, NULL, 0);
 	paint_reg = XFixesCreateRegion(dpy, NULL, 0);
+	remain_reg = XFixesCreateRegion(dpy, NULL, 0);
 	scratch_reg = XFixesCreateRegion(dpy, NULL, 0);
 	{
 		XRectangle sr = { 0, 0, (unsigned short)sw, (unsigned short)sh };
 		screen_reg = XFixesCreateRegion(dpy, &sr, 1);
 	}
+	detect_refresh_pacing();
 
 	XGrabServer(dpy);
 	if (XGetSelectionOwner(dpy, atom_cm_selection) != None ||
@@ -1532,9 +1700,14 @@ main(int argc, char **argv)
 	XSync(dpy, False);
 
 	paint_all();
+	last_damage_paint_us = now_us();
 
 	int xfd = ConnectionNumber(dpy);
 	while (running) {
+		if (stats_dump_requested) {
+			stats_dump_requested = 0;
+			dump_stats();
+		}
 		while (running && XPending(dpy)) {
 			XEvent ev;
 			XNextEvent(dpy, &ev);
@@ -1544,45 +1717,60 @@ main(int argc, char **argv)
 			break;
 
 		int freeze_timeout = -1;
-		long long now = now_ms();
+		long long now_cur_us = now_us();
+		long long now = now_cur_us / 1000LL;
 		int frozen = is_frozen(now, &freeze_timeout);
 		int pulse_timeout = -1;
 		if (!frozen)
 			pulse_timeout = focus_pulse_timeout_ms(now);
 
+		long long pace_timeout_us = -1;
 		if (dirty && !frozen) {
-			paint_all();
-			continue;
+			int can_pace = (!structural_dirty && !dirty_full &&
+			                !focus_pulse.active && min_damage_interval_us > 0);
+			if (can_pace) {
+				long long rem_us = (last_damage_paint_us + min_damage_interval_us) - now_cur_us;
+				if (rem_us > 0)
+					pace_timeout_us = rem_us;
+			}
+			if (pace_timeout_us < 0) {
+				paint_all();
+				last_damage_paint_us = now_us();
+				continue;
+			}
 		}
 
-		int timeout_ms = freeze_timeout;
-		if (pulse_timeout >= 0 && (timeout_ms < 0 || pulse_timeout < timeout_ms))
-			timeout_ms = pulse_timeout;
+		long long timeout_us = -1;
+		if (freeze_timeout >= 0)
+			timeout_us = (long long)freeze_timeout * 1000LL;
+		if (pulse_timeout >= 0) {
+			long long pus = (long long)pulse_timeout * 1000LL;
+			if (timeout_us < 0 || pus < timeout_us)
+				timeout_us = pus;
+		}
+		if (pace_timeout_us >= 0 && (timeout_us < 0 || pace_timeout_us < timeout_us))
+			timeout_us = pace_timeout_us;
 
 		fd_set fds;
 		FD_ZERO(&fds);
 		FD_SET(xfd, &fds);
 		struct timeval tv;
 		struct timeval *tvp = NULL;
-		if (timeout_ms >= 0) {
-			tv.tv_sec = timeout_ms / 1000;
-			tv.tv_usec = (timeout_ms % 1000) * 1000;
+		if (timeout_us >= 0) {
+			tv.tv_sec = timeout_us / 1000000LL;
+			tv.tv_usec = timeout_us % 1000000LL;
 			tvp = &tv;
 		}
 		int ready = select(xfd + 1, &fds, NULL, NULL, tvp);
 		if (ready < 0) {
-			if (errno == EINTR)
+			if (errno == EINTR) {
+				if (stats_dump_requested) {
+					stats_dump_requested = 0;
+					dump_stats();
+				}
 				continue;
-			break;
-		}
-		if (ready == 0) {
-			long long wake_now = now_ms();
-			int next_t = -1;
-			if (!is_frozen(wake_now, &next_t)) {
-				focus_pulse_timeout_ms(wake_now);
-				if (dirty)
-					paint_all();
 			}
+			break;
 		}
 	}
 
@@ -1604,10 +1792,14 @@ main(int argc, char **argv)
 		XFixesDestroyRegion(dpy, dirty_reg);
 	if (paint_reg != None)
 		XFixesDestroyRegion(dpy, paint_reg);
+	if (remain_reg != None)
+		XFixesDestroyRegion(dpy, remain_reg);
 	if (scratch_reg != None)
 		XFixesDestroyRegion(dpy, scratch_reg);
 	if (screen_reg != None)
 		XFixesDestroyRegion(dpy, screen_reg);
+	if (print_stats_on_exit)
+		dump_stats();
 	XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
 	XCompositeReleaseOverlayWindow(dpy, root);
 	XSync(dpy, False);
