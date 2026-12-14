@@ -96,12 +96,17 @@
     }
 
     function closeForm() {
+      const wasOpen = !el('form').hidden;
       el('form').hidden = true;
       el('list').hidden = false;
+      el('new-title').value = '';
       el('add').textContent = '＋';
       el('add').setAttribute('aria-expanded', 'false');
       el('add').setAttribute('aria-label', '新增任务');
       el('add').title = '新增任务';
+      if (wasOpen && window.dwmshell && window.dwmshell.setKeyboardFocus) {
+        window.dwmshell.setKeyboardFocus(false);
+      }
     }
 
     function expireState() {
@@ -264,8 +269,24 @@
       el('add').setAttribute('aria-expanded', 'true');
       el('add').setAttribute('aria-label', '取消新增');
       el('add').title = '取消新增';
+      if (window.dwmshell && window.dwmshell.setKeyboardFocus) {
+        window.dwmshell.setKeyboardFocus(true);
+      }
       el('new-title').focus();
     });
+    el('form').addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeForm();
+      }
+    });
+    for (const field of [el('new-title'), el('due-date')]) {
+      field.addEventListener('focus', () => {
+        if (!el('form').hidden && window.dwmshell && window.dwmshell.setKeyboardFocus) {
+          window.dwmshell.setKeyboardFocus(true);
+        }
+      });
+    }
     el('form').addEventListener('submit', event => {
       event.preventDefault();
       const title = el('new-title').value.trim();
