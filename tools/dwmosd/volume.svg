@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240">
+  <defs>
+    <linearGradient id="panel" x1="0" y1="0" x2=".24" y2="1">
+      <stop stop-color="#44454b" stop-opacity=".94"/>
+      <stop offset=".48" stop-color="#313237" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#25262a" stop-opacity=".96"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".32"/>
+      <stop offset=".45" stop-color="white" stop-opacity=".13"/>
+      <stop offset="1" stop-color="white" stop-opacity=".08"/>
+    </linearGradient>
+    <linearGradient id="porcelain" x2=".2" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#e4e5e9"/>
+    </linearGradient>
+    <clipPath id="level"><rect x="50" y="177" width="140" height="8" rx="4"/></clipPath>
+  </defs>
+
+  <!-- 连续曲率圆角 -->
+  <path d="M80 20 H160 C181 20 192 20 202 26 C207 29 211 33 214 38 C220 48 220 59 220 80
+           V160 C220 181 220 192 214 202 C211 207 207 211 202 214 C192 220 181 220 160 220
+           H80 C59 220 48 220 38 214 C33 211 29 207 26 202 C20 192 20 181 20 160
+           V80 C20 59 20 48 26 38 C29 33 33 29 38 26 C48 20 59 20 80 20Z" fill="url(#panel)" stroke="url(#rim)"/>
+
+  <g id="speaker">
+    <path fill="url(#porcelain)" d="M73 90 H84 Q87 90 90 87 L109 70
+             C114 65 119 67 119 74 V144 C119 151 114 153 109 148 L90 131
+             Q87 128 84 128 H73 Q65 128 65 120 V98 Q65 90 73 90Z"/>
+    <g fill="none" stroke="#fafafa" stroke-width="6.5" stroke-linecap="round">
+      <path id="low" d="M132 97 Q142 109 132 121"/>
+      <path id="medium" d="M145 86 C157 99 157 119 145 132"/>
+      <path id="high" d="M158 75 C176 94 176 124 158 143"/>
+      <path id="mute" display="none" d="M139 97 L163 121 M163 97 L139 121"/>
+    </g>
+  </g>
+
+  <g id="headphones" display="none">
+    <path fill="url(#porcelain)" d="M69 126 V106 C69 75 90 56 120 56
+          S171 75 171 106 V126 H165 V108 C165 82 146 66 120 66
+          S75 82 75 108 V126Z"/>
+    <g fill="url(#porcelain)">
+      <g transform="rotate(-14 83 133)">
+        <path d="M81 111 V155 Q66 154 66 139 V127 Q66 113 81 111Z"/>
+        <rect x="83" y="109" width="14" height="48" rx="6"/>
+      </g>
+      <g transform="rotate(14 157 133)">
+        <path d="M159 111 V155 Q174 154 174 139 V127 Q174 113 159 111Z"/>
+        <rect x="143" y="109" width="14" height="48" rx="6"/>
+      </g>
+    </g>
+    <path id="headphone-mute" d="M111 112 L129 130 M129 112 L111 130"
+          stroke="#fafafa" stroke-width="5.5" stroke-linecap="round" display="none"/>
+  </g>
+
+  <rect x="50" y="177" width="140" height="8" rx="4" fill="white" opacity=".2"/>
+  <rect x="50" y="177" width="140" height="8" rx="4" fill="white" clip-path="url(#level)"/>
+</svg>
