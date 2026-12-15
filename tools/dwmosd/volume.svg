@@ -23,6 +23,14 @@
            H80 C59 220 48 220 38 214 C33 211 29 207 26 202 C20 192 20 181 20 160
            V80 C20 59 20 48 26 38 C29 33 33 29 38 26 C48 20 59 20 80 20Z" fill="url(#panel)" stroke="url(#rim)"/>
 
+  <g id="brightness" display="none" transform="translate(120 108)">
+    <circle r="28" fill="url(#porcelain)"/>
+    <g fill="none" stroke="#fafafa" stroke-width="7" stroke-linecap="round">
+      <path d="M0 -40 V-50 M0 40 V50 M-40 0 H-50 M40 0 H50"/>
+      <path transform="rotate(45)" d="M0 -40 V-50 M0 40 V50 M-40 0 H-50 M40 0 H50"/>
+    </g>
+  </g>
+
   <g id="speaker">
     <path fill="url(#porcelain)" d="M73 90 H84 Q87 90 90 87 L109 70
              C114 65 119 67 119 74 V144 C119 151 114 153 109 148 L90 131

@@ -1,4 +1,4 @@
-"""X11 音量浮层。首次请求按需启动，后续按键复用同一个窗口。"""
+"""X11 音量和亮度浮层。首次请求按需启动，后续按键复用同一个窗口。"""
 
 import argparse
 import os
@@ -10,13 +10,17 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-SPEAKER, HEADPHONES, EARBUDS = 0, 1, 3
+SPEAKER, HEADPHONES, BRIGHTNESS, EARBUDS = range(4)
 
 
 def show_volume(value, muted=False, headphones=False, *, kind=None):
     if kind is None:
         kind = HEADPHONES if headphones else SPEAKER
     return _show(value, kind, muted)
+
+
+def show_brightness(value):
+    return _show(value, BRIGHTNESS)
 
 
 def _show(value, kind, muted=False):
@@ -86,7 +90,7 @@ def serve(fd):
         layers = {node.get("id"): node for node in doc.iter() if "id" in node.attrib}
         waves = 0 if muted else (value > 0) + (value > 33) + (value > 66)
         for name, visible in (("speaker", kind == SPEAKER), ("headphones", kind == HEADPHONES),
-                              ("earbuds", kind == EARBUDS),
+                              ("earbuds", kind == EARBUDS), ("brightness", kind == BRIGHTNESS),
                               ("headphone-mute", muted and kind in (HEADPHONES, EARBUDS)),
                               ("low", waves >= 1), ("medium", waves >= 2),
                               ("high", waves >= 3), ("mute", muted)):
@@ -165,9 +169,13 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--headphones", dest="kind", action="store_const", const=HEADPHONES)
     modes.add_argument("--earbuds", dest="kind", action="store_const", const=EARBUDS)
+    modes.add_argument("--brightness", dest="kind", action="store_const", const=BRIGHTNESS)
     parser.add_argument("--fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.fd is not None:
         serve(args.fd)
-    elif not show_volume(args.value, args.muted, kind=args.kind):
-        sys.exit("无法启动 dwmosd，请检查 X11 和 GTK 依赖")
+    else:
+        ok = (show_brightness(args.value) if args.kind == BRIGHTNESS else
+              show_volume(args.value, args.muted, kind=args.kind))
+        if not ok:
+            sys.exit("无法启动 dwmosd，请检查 X11 和 GTK 依赖")
