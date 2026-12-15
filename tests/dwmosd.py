@@ -7,7 +7,7 @@ import time
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "tools/dwmosd"))
-from dwmosd import show_volume
+from dwmosd import EARBUDS, show_volume
 
 
 def visible():
@@ -65,6 +65,13 @@ if __name__ == "__main__":
         capture("headphones-muted")
         assert pixels("headphones") == pixels("headphones-muted") == pixels("high")
         assert pixels("headphones", 110, 115, 40, 40) != pixels("headphones-muted", 110, 115, 40, 40)
+        assert show_volume(80, kind=EARBUDS)
+        capture("earbuds")
+        assert pixels("earbuds", 80, 70, 100, 100) != pixels("headphones", 80, 70, 100, 100)
+        assert show_volume(80, muted=True, kind=EARBUDS)
+        capture("earbuds-muted")
+        assert pixels("earbuds") == pixels("earbuds-muted") == pixels("high")
+        assert pixels("earbuds", 110, 115, 40, 40) != pixels("earbuds-muted", 110, 115, 40, 40)
         time.sleep(.5)
         assert visible() == ids
         assert subprocess.check_output(["xdotool", "getwindowfocus", "-f"]) == focus

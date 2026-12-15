@@ -10,13 +10,22 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-def show_volume(value, muted=False, headphones=False):
+SPEAKER, HEADPHONES, EARBUDS = 0, 1, 3
+
+
+def show_volume(value, muted=False, headphones=False, *, kind=None):
+    if kind is None:
+        kind = HEADPHONES if headphones else SPEAKER
+    return _show(value, kind, muted)
+
+
+def _show(value, kind, muted=False):
     """返回 False 时调用方可回退到普通通知。"""
     display = os.getenv("DISPLAY")
     if not display:
         return False
-    address = f"\0dwmosd-v2-{os.getuid()}-{display}"
-    data = bytes((max(0, min(100, int(value))), bool(muted), bool(headphones)))
+    address = f"\0dwmosd-v4-{os.getuid()}-{display}"
+    data = bytes((max(0, min(100, int(value))), kind, bool(muted)))
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
         sock.setblocking(False)
         try:
@@ -72,12 +81,13 @@ def serve(fd):
     frame = None
     timer = 0
 
-    def render(value, muted, headphones):
+    def render(value, kind, muted):
         doc = ET.fromstring(svg)
         layers = {node.get("id"): node for node in doc.iter() if "id" in node.attrib}
         waves = 0 if muted else (value > 0) + (value > 33) + (value > 66)
-        for name, visible in (("speaker", not headphones), ("headphones", headphones),
-                              ("headphone-mute", muted),
+        for name, visible in (("speaker", kind == SPEAKER), ("headphones", kind == HEADPHONES),
+                              ("earbuds", kind == EARBUDS),
+                              ("headphone-mute", muted and kind in (HEADPHONES, EARBUDS)),
                               ("low", waves >= 1), ("medium", waves >= 2),
                               ("high", waves >= 3), ("mute", muted)):
             layers[name].set("display", "inline" if visible else "none")
@@ -113,7 +123,7 @@ def serve(fd):
                 packet = sock.recv(4)
             except BlockingIOError:
                 break
-            if len(packet) == 3 and packet[0] <= 100 and max(packet[1:]) <= 1:
+            if len(packet) == 3 and packet[0] <= 100 and packet[1] <= EARBUDS and packet[2] <= 1:
                 data = packet
         if data is None:
             return True
@@ -141,7 +151,7 @@ def serve(fd):
         window.queue_draw()
         return True
 
-    render(100, False, False)
+    render(100, SPEAKER, False)
     window.connect("draw", draw)
     GLib.io_add_watch(sock.fileno(), GLib.IO_IN, receive)
     print("ready", flush=True)
@@ -152,10 +162,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("value", type=int, nargs="?", default=65)
     parser.add_argument("--muted", action="store_true")
-    parser.add_argument("--headphones", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--headphones", dest="kind", action="store_const", const=HEADPHONES)
+    modes.add_argument("--earbuds", dest="kind", action="store_const", const=EARBUDS)
     parser.add_argument("--fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.fd is not None:
         serve(args.fd)
-    elif not show_volume(args.value, args.muted, args.headphones):
-        sys.exit("无法启动 dwmosd，请检查 X11 合成器和 GTK 依赖")
+    elif not show_volume(args.value, args.muted, kind=args.kind):
+        sys.exit("无法启动 dwmosd，请检查 X11 和 GTK 依赖")
